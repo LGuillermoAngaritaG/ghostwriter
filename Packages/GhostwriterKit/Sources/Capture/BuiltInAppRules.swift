@@ -12,6 +12,14 @@ public enum BuiltInAppRules {
         AppCatalog.terminals.contains(bundleID)
     }
 
+    /// A terminal can show secrets, so a server gets its text only from an app where the user turned suggestions
+    /// on. The field's kind also covers a terminal inside another app, such as Orca's. `saved` is the user's own rule
+    /// for the app, without the built-in defaults.
+    public static func serverMayRead(_ kind: FieldKind, in bundleID: String, saved: AppRule?) -> Bool {
+        guard kind == .terminal || isTerminal(bundleID) else { return true }
+        return saved?.completionsEnabled == true
+    }
+
     public static func isCodeEditor(_ bundleID: String) -> Bool {
         AppCatalog.isCodeEditor(bundleID)
     }

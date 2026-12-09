@@ -14,7 +14,7 @@ enum Diagnostics {
             Ghostwriter \(AppVersion.label)
             macOS \(ProcessInfo.processInfo.operatingSystemVersionString.replacing("Version ", with: ""))
             Mac: \(macModel), \(hardware.chip.isEmpty ? "Apple silicon" : hardware.chip), \(hardware.memoryGB) GB
-            Model: \(models.activeModel?.displayName ?? "none"), \(appState.modelStatus.diagnosticLabel)
+            Model: \(modelName(preferences, models)), \(appState.modelStatus.diagnosticLabel)
             Source: \(source(preferences))
             New context without room to stage: \(services.engine.inPlaceStagingCount) since launch
             Accessibility: \(onOff(appState.accessibilityGranted)), Screen Recording: \(onOff(appState.screenRecordingGranted)), \
@@ -36,6 +36,12 @@ enum Diagnostics {
     }
 
     private static func onOff(_ value: Bool) -> String { value ? "on" : "off" }
+
+    /// The model that writes: the server's model name with the Server source.
+    private static func modelName(_ preferences: Preferences, _ models: ModelLibrary) -> String {
+        if preferences.modelSource == .server { return preferences.remoteModel.isEmpty ? "none" : preferences.remoteModel }
+        return models.activeModel?.displayName ?? "none"
+    }
 
     /// The local model, or the API and the server's host, never the key or the full address.
     private static func source(_ preferences: Preferences) -> String {

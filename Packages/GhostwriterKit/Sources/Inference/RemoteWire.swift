@@ -7,6 +7,11 @@ enum RemoteWire {
     /// A suggestion is a few words and a draft a paragraph, so a larger reply is not a real answer.
     static let maxReplyBytes = 256 * 1024
 
+    /// Whether `plain` leaves optional fields out for this API, so a refused request is worth sending again.
+    static func hasPlainForm(_ api: RemoteAPI) -> Bool {
+        api != .openAICompletions
+    }
+
     static let chatInstructions = """
         You are the autocomplete in a text field. The user's message holds some context and then the text being \
         written, which ends at the cursor. Reply with only the text that comes next at the cursor, as the writer \
@@ -162,6 +167,10 @@ enum RemoteWire {
         if request.mode == .inline {
             if let newline = text.firstIndex(where: \.isNewline) { text = String(text[..<newline]) }
             text = cutAtSentenceEnd(text)
+        } else {
+            // As the local engine's drafts: a base model can run on into a copy of its own lines or of the prompt.
+            text = TextRules.truncatingAtRepeatedLine(text)
+            if request.tuning.blocksEchoes { text = withoutEcho(text, source: request.prompt) }
         }
         text = TextRules.trimmingTrailingWhitespace(cut(text, toWords: request.maxWords))
         if !request.textAfter.isEmpty {
@@ -220,15 +229,30 @@ enum RemoteWire {
         return line.filter { $0 == "\"" }.count % 2 == 1
     }
 
-    /// Drops control characters other than line breaks and tabs, and the invisible marks that reorder text, so a
-    /// reply cannot insert text that reads differently from how it shows.
+    /// Drops control characters other than line breaks and tabs, and the invisible format characters: marks that
+    /// reorder text, zero-width spaces, and tag characters that can hide text. A reply then cannot insert text that
+    /// reads differently from how it shows. The zero-width joiner and non-joiner stay: emoji and some scripts need them.
     static func withoutControlCharacters(_ text: String) -> String {
         String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
-            if scalar == "\n" || scalar == "\t" { return true }
-            if scalar.properties.generalCategory == .control { return false }
-            return !(0x202A...0x202E).contains(scalar.value) && !(0x2066...0x2069).contains(scalar.value)
-                && scalar.value != 0x200E && scalar.value != 0x200F
+            if scalar == "\n" || scalar == "\t" || scalar == "\u{200C}" || scalar == "\u{200D}" { return true }
+            switch scalar.properties.generalCategory {
+            case .control, .format: return false
+            default: return true
+            }
         }))
+    }
+
+    /// Cuts a draft where it starts to repeat the prompt or itself, checked word by word as the local engine checks
+    /// each new token (`TextRules.echoStart`).
+    static func withoutEcho(_ text: String, source: String) -> String {
+        let grams = TextRules.wordGrams(TextRules.words(source), length: TextRules.echoWords)
+        for end in TextRules.wordStarts(text).dropFirst() + [text.endIndex] {
+            let head = String(text[..<end])
+            if let start = TextRules.echoStart(head, source: source, sourceGrams: grams) {
+                return TextRules.trimmingToBoundary(String(head[..<start]))
+            }
+        }
+        return text
     }
 
     /// The length of the longest end of the text before the caret, two words or more, that the reply repeats first.

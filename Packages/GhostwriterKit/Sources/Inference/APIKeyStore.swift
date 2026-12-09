@@ -9,6 +9,8 @@ public protocol APIKeyStore: Sendable {
     func hasKey(for host: String) throws -> Bool
     func save(_ key: String, for host: String) throws
     func delete(for host: String) throws
+    /// Deletes the key of every server, as Reset does.
+    func deleteAll() throws
 }
 
 public enum APIKeyStoreError: LocalizedError, Equatable {
@@ -87,5 +89,15 @@ public struct KeychainAPIKeyStore: APIKeyStore {
     public func delete(for host: String) throws {
         let status = SecItemDelete(query(for: host) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw APIKeyStoreError.status(status) }
+    }
+
+    public func deleteAll() throws {
+        let query = [kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary
+        // The login keychain can delete one matching item per call.
+        while true {
+            let status = SecItemDelete(query)
+            if status == errSecItemNotFound { return }
+            guard status == errSecSuccess else { throw APIKeyStoreError.status(status) }
+        }
     }
 }

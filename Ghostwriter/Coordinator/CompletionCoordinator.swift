@@ -775,7 +775,8 @@ final class CompletionCoordinator {
             let done = ContinuousClock.now
             let stats = models.isRemote ? GenerationStats() : await services.engine.lastStats
             Self.log.info("Timing ms: context \(Self.ms(contextReady - started), privacy: .public), prompt \(Self.ms(promptReady - contextReady), privacy: .public), engine \(Self.ms(done - promptReady), privacy: .public) (prefill \(Int(stats.prefillMilliseconds), privacy: .public), search \(Int(stats.searchMilliseconds), privacy: .public), rerank \(Int(stats.rerankMilliseconds), privacy: .public)), tokens \(stats.reusedTokens, privacy: .public)/\(stats.promptTokens, privacy: .public) reused, \(candidates.count, privacy: .public) candidates")
-            guard !Task.isCancelled else { return }
+            // A reply from a model that is no longer in use is dropped, as the stream does.
+            guard !Task.isCancelled, generator === models.generator else { return }
             present(candidates.map(\.text), from: snapshot, kind: mode == .draft ? .draft : .completion)
         } catch is CancellationError {
             return
@@ -849,6 +850,10 @@ final class CompletionCoordinator {
         guard !appState.isPaused(bundleID: snapshot.app.bundleID) else { return false }
         let rule = rule(for: snapshot)
         guard rule.completionsEnabled != false, isOnEverywhere else { return false }
+        let bundleID = snapshot.app.bundleID
+        if models.isRemote, !BuiltInAppRules.serverMayRead(snapshot.kind, in: bundleID, saved: services.appRules.rule(for: bundleID)) {
+            return false
+        }
         if forced { return true }
         if isBrieflyPaused { return false }
         if InputSource.current == .inputMethod, !isCommitted(snapshot) { return false }
@@ -1899,7 +1904,8 @@ final class CompletionCoordinator {
         case .none: nil
         }
         guard propose != nil || score != nil else {
-            showNotice(Badge("Download a model first", icon: .alert), in: snapshot)
+            // A server cannot score fixes, so with the Server source only Apple Intelligence proofreads.
+            showNotice(Badge(models.isRemote ? "Proofreading needs Apple Intelligence" : "Download a model first", icon: .alert), in: snapshot)
             return
         }
         showNotice(.busy, in: snapshot, for: nil)

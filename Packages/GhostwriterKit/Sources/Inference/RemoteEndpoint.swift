@@ -26,11 +26,11 @@ public enum RemoteAPI: String, Sendable, Hashable, CaseIterable {
 }
 
 public struct RemoteEndpoint: Sendable, Hashable {
-    public var api: RemoteAPI
-    public var baseURL: URL
-    public var model: String
+    public let api: RemoteAPI
+    public let baseURL: URL
+    public let model: String
     /// Empty for servers that take no key, such as one on this Mac.
-    public var apiKey: String
+    public let apiKey: String
 
     /// Checks the address before any key or text is sent: HTTPS, or plain HTTP only to this Mac.
     public init(api: RemoteAPI, baseURL: String, model: String, apiKey: String) throws(RemoteError) {

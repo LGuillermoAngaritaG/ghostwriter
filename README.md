@@ -34,10 +34,10 @@ Press Tab. That's the interface. Tab takes the next word, and the key above Tab 
 
 ## Privacy
 
-Your words never leave this Mac, unless you choose an API in Settings > Model (see [Use an API or a server](#use-an-api-or-a-server)).
+Your words never leave this Mac, unless you set Settings > Model to Server (see [Use an API or a server](#use-an-api-or-a-server)).
 
 - Ghostwriter has no cloud service, no account, no analytics and no telemetry.
-- It connects to the internet for two things only: model downloads from Hugging Face and update checks. When you choose an API, it also sends each suggestion request to that server.
+- It connects to the internet for two things only: model downloads from Hugging Face and update checks. With the Server source, it also sends each suggestion request to that server.
 - It never reads or records text from secure fields, payment card and one-time code fields, password managers or apps you exclude. It never records what you type in a terminal.
 - While suggestions are off everywhere, it records nothing, unloads its model and reads text only for a shortcut you press.
 - Recorded writing, snippets and statistics are in one database file on your Mac, encrypted with AES-256 ([SQLCipher](https://www.zetetic.net/sqlcipher/)). The key is a random one in your login keychain, made on first launch. Settings > Privacy & Data shows the file, and you can erase it there.
@@ -126,7 +126,8 @@ Enter the model name and, if the server needs one, an API key, then click Apply.
 - **Speed.** A request takes about 0.1 to 0.7 s on a small model in llama.cpp on this Mac, and about 0.7 to 2.5 s with OpenAI and Anthropic. Ghostwriter waits for a short pause in your typing before it asks (longer for a server that is not on this Mac), and it does not ask again while you type through a suggestion or accept it word by word. A small, fast model works best; reasoning models are slower.
 - **Errors.** A rejected key or an unknown model stops suggestions and shows in Settings > Model until you change the settings or a test works. When the server is busy or down, Ghostwriter waits longer between requests, and after three failures in a row it shows the error and tries again a minute later.
 - **Typo fixes and proofreading** score text with the model on this Mac, which an API cannot do. With an API, typo fixes come from the macOS spell checker alone (offered, never made automatically, so names and jargon are flagged more often), and proofreading uses Apple Intelligence where it is available.
-- To test a server from the command line: `GW_LIVE_API=openAIChat GW_LIVE_BASE_URL=http://localhost:11434/v1 GW_LIVE_MODEL=llama3.2 swift test --package-path Packages/GhostwriterKit --filter RemoteLive` (add `GW_LIVE_KEY` for a server that needs a key).
+- **Reset all settings** in Settings > Privacy also deletes the saved API keys.
+- To test a server from the command line: `GW_LIVE_API=openAIChat GW_LIVE_BASE_URL=http://localhost:11434/v1 GW_LIVE_MODEL=llama3.2 swift test --package-path Packages/GhostwriterKit --filter RemoteLive` (add `GW_LIVE_KEY` for a server that needs a key). The keychain tests write to your login keychain, so they run only with `GW_KEYCHAIN_TESTS=1`.
 
 ## FAQ
 
@@ -168,6 +169,8 @@ Quit Ghostwriter from the menu bar and move it to the Trash. To remove its data 
 rm -rf ~/Library/Application\ Support/com.mshl.ghostwriter
 defaults delete com.mshl.ghostwriter
 security delete-generic-password -s com.mshl.ghostwriter -a database
+# API keys of the Server source, one per server: each run deletes one.
+while security delete-generic-password -s com.mshl.ghostwriter.api-key >/dev/null 2>&1; do :; done
 ```
 
 With Homebrew: `brew uninstall --zap --cask ghostwriter`.

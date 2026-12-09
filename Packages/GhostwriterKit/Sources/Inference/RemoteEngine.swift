@@ -91,12 +91,18 @@ public final class RemoteEngine: TextGenerator {
     }
 
     /// Sends one short request and returns the suggestion, so the settings can show that the server answers. It
-    /// is sent even after a failure, so the user can check a fix.
+    /// is sent even after a failure, so the user can check a fix. A failure counts like any other, so a rejected key
+    /// found by a test stops suggestions too.
     public func check() async throws -> String {
         let request = CompletionRequest(
             prompt: "I am typing on my Mac.\n\nWhat I am writing:\n\nThanks for the update, I will ", maxWords: 6
         )
-        return try await candidates(for: request).first?.text ?? ""
+        do {
+            return try await candidates(for: request).first?.text ?? ""
+        } catch {
+            report(error)
+            throw error
+        }
     }
 
     // MARK: HTTP
@@ -107,10 +113,11 @@ public final class RemoteEngine: TextGenerator {
         let reply: String
         do {
             reply = try await send(RemoteWire.urlRequest(for: request, endpoint: endpoint, plain: plain))
-        } catch RemoteError.server(status: 400) where !plain {
-            // Older models and some servers refuse a field such as `effort`: the same request without it.
-            reply = try await send(RemoteWire.urlRequest(for: request, endpoint: endpoint, plain: true))
+        } catch RemoteError.server(status: 400) where !plain && RemoteWire.hasPlainForm(endpoint.api) {
+            // Older models and some servers refuse a field such as `effort`: the same request without it. Later
+            // requests leave it out even when this one fails, so a server that refuses every request gets each once.
             health.withLock { $0.plainBody = true }
+            reply = try await send(RemoteWire.urlRequest(for: request, endpoint: endpoint, plain: true))
         }
         health.withLock { health in
             health.failures = 0
@@ -120,28 +127,47 @@ public final class RemoteEngine: TextGenerator {
         return [Candidate(text: text, score: 0)]
     }
 
+    /// The body of an error reply is never read: it is not shown or logged.
     private func send(_ urlRequest: URLRequest) async throws -> String {
-        let data: Data
+        let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: urlRequest)
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch is CancellationError {
-            throw CancellationError()
+            (bytes, response) = try await session.bytes(for: urlRequest)
         } catch {
-            throw RemoteError.unreachable
+            throw Self.transportError(error)
         }
         guard let http = response as? HTTPURLResponse else { throw RemoteError.unreadableResponse }
         switch http.statusCode {
         case 200..<300:
-            guard data.count <= RemoteWire.maxReplyBytes else { throw RemoteError.unreadableResponse }
-            return try RemoteWire.text(from: data, api: endpoint.api)
+            return try RemoteWire.text(from: try await Self.body(of: bytes, expectedLength: response.expectedContentLength), api: endpoint.api)
         case 401, 403: throw endpoint.apiKey.isEmpty ? RemoteError.missingKey : .unauthorized
         case 404: throw RemoteError.notFound
         case 429: throw RemoteError.rateLimited
         default: throw RemoteError.server(status: http.statusCode)
         }
+    }
+
+    /// Reads at most `RemoteWire.maxReplyBytes`: a longer reply is refused while it arrives, not after.
+    private static func body(of bytes: URLSession.AsyncBytes, expectedLength: Int64) async throws -> Data {
+        guard expectedLength <= Int64(RemoteWire.maxReplyBytes) else { throw RemoteError.unreadableResponse }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                data.append(byte)
+                guard data.count <= RemoteWire.maxReplyBytes else { throw RemoteError.unreadableResponse }
+            }
+        } catch let error as RemoteError {
+            throw error
+        } catch {
+            throw transportError(error)
+        }
+        return data
+    }
+
+    private static func transportError(_ error: any Error) -> any Error {
+        if error is CancellationError { return error }
+        if let error = error as? URLError, error.code == .cancelled { return CancellationError() }
+        return RemoteError.unreachable
     }
 
     /// A failure the user must fix stops the engine. Other failures pause inline requests for 1, 2, 4 and up to 60

@@ -224,8 +224,11 @@ import Testing
         #expect(chat("and left.", prompt: "He said \"hi\"") == " and left.")
     }
 
-    @Test func controlAndDirectionCharactersAreDropped() {
+    @Test func controlAndInvisibleCharactersAreDropped() {
         #expect(chat("agenda\u{202E}txt.exe\u{0007} for Monday", prompt: "plan the ") == "agendatxt.exe for Monday")
+        let hidden = "\u{061C}\u{200B}\u{200E}\u{2060}\u{FEFF}\u{00AD}\u{E0041}\u{E0042}"
+        #expect(chat("agenda\(hidden) for Monday", prompt: "plan the ") == "agenda for Monday")
+        #expect(RemoteWire.withoutControlCharacters("👩\u{200D}💻 and ❤\u{FE0F}") == "👩\u{200D}💻 and ❤\u{FE0F}")
     }
 
     @Test func endsAtTheFirstSentenceOrLineAndTheWordLimit() {
@@ -254,6 +257,23 @@ import Testing
         #expect(RemoteWire.suggestion(from: "t to go", for: mid, api: .openAICompletions) == "t to go")
     }
 
+    @Test func draftsStopWhereTheyRepeatThePrompt() {
+        let request = CompletionRequest(
+            prompt: "What I am writing:\n\nHi team,\n\nQuick update on the launch: this project is on track for Friday.",
+            maxWords: 80, mode: .draft
+        )
+        let reply = " The docs are ready.\n\nBest regards,\nAnna\n\nWhat I am typing:\n\nHi team,\n\nQuick update on the launch: this project is on track"
+        let draft = RemoteWire.suggestion(from: reply, for: request, api: .openAICompletions)
+        #expect(draft?.contains("Quick update") == false)
+        #expect(draft?.hasPrefix(" The docs are ready.\n\nBest regards,\nAnna") == true)
+    }
+
+    @Test func draftsStopAtARepeatedLine() {
+        let request = CompletionRequest(prompt: "Notes: ", maxWords: 80, mode: .draft)
+        let reply = "Agenda for Monday\nBudget review\nAgenda for Monday\nBudget review"
+        #expect(RemoteWire.suggestion(from: reply, for: request, api: .anthropic) == "Agenda for Monday\nBudget review")
+    }
+
     @Test func draftsStopAtAPromptLabel() {
         let request = CompletionRequest(prompt: "Notes: ", maxWords: 80, mode: .draft, stopStrings: ["Text I recently copied:"])
         let reply = "First line.\nSecond line.\n\nText I recently copied:\nsecret"
@@ -270,10 +290,13 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         var redirect: String?
         /// Answers 400 to a request whose body holds this text, as a server that refuses a field does.
         var refusing: String?
+        /// Sends `Content-Length`; without it the reply arrives with no length, as a streamed one does.
+        var declaresLength = false
     }
 
     static let replies = Mutex<[String: Reply]>([:])
     static let requests = Mutex<[String: [URLRequest]]>([:])
+    private let stopped = Atomic<Bool>(false)
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -291,8 +314,11 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         let (seconds, attoseconds) = reply.delay.components
         let milliseconds = Int(seconds) * 1000 + Int(attoseconds / 1_000_000_000_000_000)
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(milliseconds)) { [self] in
-            let headers = reply.redirect.map { ["Location": $0] } ?? [:]
-            guard let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
+            var headers = reply.redirect.map { ["Location": $0] } ?? [:]
+            if reply.declaresLength { headers["Content-Length"] = "\(reply.body.utf8.count)" }
+            guard !stopped.load(ordering: .relaxed),
+                  let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers)
+            else { return }
             if let redirect = reply.redirect.flatMap(URL.init(string:)) {
                 var next = request
                 next.url = redirect
@@ -304,7 +330,9 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stopped.store(true, ordering: .relaxed)
+    }
 
     /// URLSession hands a request's body to the protocol as a stream.
     static func body(of request: URLRequest) -> String {
@@ -324,6 +352,14 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
 
     static func sent(to host: String) -> [URLRequest] {
         requests.withLock { $0[host] ?? [] }
+    }
+
+    /// Waits until a request reached the server, so a test can act while it runs.
+    static func waitForRequest(to host: String) async throws {
+        for _ in 0..<400 where sent(to: host).isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(!sent(to: host).isEmpty)
     }
 
     /// The app's own session, with requests answered here instead of by the network.
@@ -435,10 +471,35 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         #expect(bodies.map { $0.contains("output_config") } == [true, false, false])
     }
 
-    @Test func anOversizedReplyIsNotRead() async throws {
+    @Test(arguments: [false, true]) func anOversizedReplyIsRefused(declaresLength: Bool) async throws {
         let huge = #"{"choices":[{"message":{"content":""# + String(repeating: "a", count: RemoteWire.maxReplyBytes) + #""}}]}"#
-        let engine = try engine(host: "huge.test", reply: .init(status: 200, body: huge))
+        let host = "huge-\(declaresLength).test"
+        let engine = try engine(host: host, reply: .init(status: 200, body: huge, declaresLength: declaresLength))
         await #expect(throws: RemoteError.unreadableResponse) { try await engine.complete(request, onPartial: nil) }
+    }
+
+    @Test func aTestThatFindsARejectedKeyStopsSuggestions() async throws {
+        let failures = Mutex<[RemoteError]>([])
+        let engine = try engine(
+            host: "check-auth.test", reply: .init(status: 401, body: "{}"), onFailure: { error in failures.withLock { $0.append(error) } }
+        )
+        await #expect(throws: RemoteError.unauthorized) { try await engine.check() }
+        #expect(failures.withLock { $0 } == [.unauthorized])
+        #expect(await drain(engine.suggestions(for: request)).isEmpty)
+        #expect(RemoteStubProtocol.sent(to: "check-auth.test").count == 1)
+    }
+
+    @Test func aRefusedTextCompletionIsNotSentAgain() async throws {
+        let engine = try engine(host: "completions-400.test", api: .openAICompletions, reply: .init(status: 400, body: ""))
+        await #expect(throws: RemoteError.server(status: 400)) { try await engine.complete(request, onPartial: nil) }
+        #expect(RemoteStubProtocol.sent(to: "completions-400.test").count == 1)
+    }
+
+    @Test func aServerThatRefusesEveryRequestGetsEachOnceAfterTheFirst() async throws {
+        let engine = try engine(host: "always-400.test", api: .anthropic, reply: .init(status: 400, body: ""))
+        await #expect(throws: RemoteError.server(status: 400)) { try await engine.complete(request, onPartial: nil) }
+        await #expect(throws: RemoteError.server(status: 400)) { try await engine.complete(request, onPartial: nil) }
+        #expect(RemoteStubProtocol.sent(to: "always-400.test").count == 3)
     }
 
     @Test func typingWithinTheDebounceSendsOneRequest() async throws {
@@ -458,15 +519,19 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
     }
 
     @Test func aNewerRequestReplacesTheRunningOne() async throws {
-        let engine = try engine(host: "slow.test", reply: .init(status: 200, body: agenda, delay: .milliseconds(500)))
+        let engine = try engine(host: "slow.test", reply: .init(status: 200, body: agenda, delay: .milliseconds(300)))
         let first = engine.suggestions(for: request)
-        _ = engine.suggestions(for: request)
+        try await RemoteStubProtocol.waitForRequest(to: "slow.test")
+        let second = engine.suggestions(for: request)
         #expect(await drain(first).isEmpty)
+        #expect(await drain(second) == [["agenda"]])
+        #expect(RemoteStubProtocol.sent(to: "slow.test").count == 2)
     }
 
-    @Test func cancelEndsTheStream() async throws {
-        let engine = try engine(host: "cancel.test", reply: .init(status: 200, body: agenda, delay: .milliseconds(500)))
+    @Test func cancelEndsTheRunningRequest() async throws {
+        let engine = try engine(host: "cancel.test", reply: .init(status: 200, body: agenda, delay: .milliseconds(300)))
         let subscription = engine.suggestions(for: request)
+        try await RemoteStubProtocol.waitForRequest(to: "cancel.test")
         engine.cancel()
         #expect(await drain(subscription).isEmpty)
     }
@@ -479,11 +544,10 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-/// Saving keys needs a login keychain. Without one, as in a test run with a temporary home folder, macOS waits for
-/// a keychain that never comes, so the suite runs only where the login keychain exists.
-@Suite(.serialized, .enabled(if: FileManager.default.fileExists(
-    atPath: (ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()) + "/Library/Keychains/login.keychain-db"
-)))
+/// Writes to the login keychain, so it runs only when asked, like the live tests:
+/// `GW_KEYCHAIN_TESTS=1 swift test --filter KeychainAPIKeyStore`. Without a login keychain, as with a temporary home
+/// folder, macOS waits for one that never comes.
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["GW_KEYCHAIN_TESTS"] != nil))
 struct KeychainAPIKeyStoreTests {
     let store = KeychainAPIKeyStore(service: "com.mshl.ghostwriter.tests.api-key.\(UUID().uuidString)")
 
@@ -503,5 +567,15 @@ struct KeychainAPIKeyStoreTests {
         try store.delete(for: "api.example.test")
         #expect(try store.key(for: "api.example.test") == nil)
         try store.delete(for: "api.example.test")
+    }
+
+    @Test func deleteAllRemovesTheKeyOfEveryServer() throws {
+        defer { try? store.deleteAll() }
+        try store.save("first", for: "api.example.test")
+        try store.save("second", for: "other.example.test")
+        try store.deleteAll()
+        #expect(try !store.hasKey(for: "api.example.test"))
+        #expect(try !store.hasKey(for: "other.example.test"))
+        try store.deleteAll()
     }
 }

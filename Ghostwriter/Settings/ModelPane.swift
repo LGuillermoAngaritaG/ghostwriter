@@ -5,6 +5,7 @@ struct ModelPane: View {
     @Environment(ModelLibrary.self) private var library
     @Environment(AppState.self) private var appState
     @Environment(Preferences.self) private var preferences
+    @Environment(\.settingsMatches) private var matches
     @State private var pendingDeletion: ModelSpec?
     @State private var isConfirmingDeletion = false
     @State private var deletionError: String?
@@ -14,6 +15,8 @@ struct ModelPane: View {
     /// The source shown below the switch. Local model applies at once; Server waits for Apply in its section, so no
     /// text goes to a server before its settings are complete.
     @State private var source: ModelSource = .local
+    /// Whether a search may show the source its matches are in. Off once the user picks a source during that search.
+    @State private var followsSearch = true
 
     var body: some View {
         SettingsPaneView(pane: .model) {
@@ -27,15 +30,15 @@ struct ModelPane: View {
                     .fixedSize()
                 }
             } footer: {
-                if source == .server, preferences.modelSource == .local {
+                if shownSource == .server, preferences.modelSource == .local {
                     Text("The local model stays in use until you click Apply below.")
                 }
             }
 
-            if source == .local {
+            if shownSource == .local {
                 localModelSections
             } else {
-                APISection()
+                ServerSection()
             }
         }
         .onAppear {
@@ -43,6 +46,10 @@ struct ModelPane: View {
             library.refresh()
         }
         .onChange(of: preferences.modelSource) { source = preferences.modelSource }
+        .onChange(of: matches) {
+            followsSearch = true
+            source = shownSource
+        }
         .confirmationDialog(
             "Delete \(pendingDeletion?.displayName ?? "this model")?",
             isPresented: $isConfirmingDeletion,
@@ -64,11 +71,19 @@ struct ModelPane: View {
         }
     }
 
+    /// A search shows the source of its first match in the same pass, so the page can scroll to that row. It never
+    /// changes the source in use.
+    private var shownSource: ModelSource {
+        guard followsSearch, let found = matches.lazy.compactMap(ModelSetting.sourceOfRow(titled:)).first else { return source }
+        return found
+    }
+
     /// Choosing the local model applies at once: it sends nothing anywhere.
     private var sourceChoice: Binding<ModelSource> {
         Binding {
-            source
+            shownSource
         } set: { choice in
+            followsSearch = false
             source = choice
             if choice == .local { preferences.modelSource = .local }
         }
@@ -302,6 +317,7 @@ private struct ModelInUseRow: View {
     private var detail: String {
         if usesServer, case .ready = status { return "Writing your suggestions on the server." }
         if usesServer, case .failed(let message) = status { return message }
+        if usesServer, case .unloadedWhileOff = status { return "Paused while suggestions are off everywhere." }
         return switch status {
         case .notInstalled: "Download a model below to start getting suggestions."
         case .downloading: "Downloading the model\u{2026}"
@@ -315,6 +331,15 @@ private struct ModelInUseRow: View {
 
 enum ModelSetting: SettingKey {
     case modelInUse, source, models, found, ownModels, apiType, server, apiModel, apiKey
+
+    /// The source whose section holds the row, or nil for a row shown with both.
+    static func sourceOfRow(titled title: String) -> ModelSource? {
+        switch allCases.first(where: { $0.text.title == title }) {
+        case .models, .found, .ownModels: .local
+        case .apiType, .server, .apiModel, .apiKey: .server
+        case .modelInUse, .source, nil: nil
+        }
+    }
 
     var text: SettingText {
         switch self {

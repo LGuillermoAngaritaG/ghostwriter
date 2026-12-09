@@ -13,16 +13,13 @@ final class AppServices {
 
     let memory: MemoryStore?
     let engine = CompletionEngine()
-    /// The API engine in use, made anew for each change of the API settings. Nil while the model on this Mac writes.
-    var remote: RemoteEngine?
-    let remoteSession = RemoteEngine.makeSession()
-    let apiKeys: any APIKeyStore = KeychainAPIKeyStore()
     let downloader: ModelDownloader
     let assistant = WritingAssistant()
     let models: ModelLibrary
     let appRules: AppRuleLibrary
     let snippets: SnippetLibrary
     let cotypist: CotypistImporter
+    let server: ServerSettings
     let updaterController: SPUStandardUpdaterController
     private let updateReminder: UpdateReminder
 
@@ -35,6 +32,7 @@ final class AppServices {
         appRules = AppRuleLibrary(store: memory, preferences: preferences)
         snippets = SnippetLibrary(store: memory)
         cotypist = CotypistImporter(preferences: preferences, memory: memory, appRules: appRules)
+        server = ServerSettings(preferences: preferences, appState: appState)
         updateReminder = UpdateReminder(appState: appState)
         updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: updateReminder)
         if !WritingAssistant.isAvailable {

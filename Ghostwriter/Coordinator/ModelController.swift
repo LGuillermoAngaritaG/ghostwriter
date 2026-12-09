@@ -24,6 +24,8 @@ final class ModelController {
     private var memoryPressure: DispatchSourceMemoryPressure?
     private var memoryIsCritical = false
     private var usesRemote = false
+    /// Counts the server engines made, so a failure from an older engine is ignored even when its settings return.
+    private var remoteActivation = 0
     private var remoteRetry: Task<Void, Never>?
 
     init(services: AppServices, appState: AppState, preferences: Preferences, power: PowerMonitor) {
@@ -101,7 +103,17 @@ final class ModelController {
     func reconcile() {
         if isRemote {
             usesRemote = true
-            useRemote(preferences.remoteAPI)
+            if suggestionsOn {
+                useRemote(preferences.remoteAPI)
+            } else {
+                // Nothing goes to the server while suggestions are off everywhere.
+                if loadedID != nil {
+                    loadedID = nil
+                    stopRemote()
+                    unloadLocalModel()
+                }
+                appState.modelStatus = .unloadedWhileOff
+            }
             return
         }
         if usesRemote {
@@ -168,7 +180,7 @@ final class ModelController {
         let endpoint: RemoteEndpoint
         do {
             let host = RemoteEndpoint.hostKey(of: try RemoteEndpoint.validated(preferences.remoteBaseURL))
-            let key = try services.apiKeys.key(for: host) ?? ""
+            let key = try services.server.keys.key(for: host) ?? ""
             endpoint = try RemoteEndpoint(api: api, baseURL: preferences.remoteBaseURL, model: preferences.remoteModel, apiKey: key)
             guard endpoint.mayReceiveText else { throw RemoteError.missingKey }
         } catch {
@@ -186,10 +198,11 @@ final class ModelController {
         loadedID = id
         stopRemote()
         unloadLocalModel()
-        let remote = RemoteEngine(endpoint: endpoint, session: services.remoteSession) { [weak self] error in
-            Task { @MainActor in self?.remoteFailed(error, id: id) }
+        let activation = remoteActivation
+        let remote = RemoteEngine(endpoint: endpoint, session: services.server.session) { [weak self] error in
+            Task { @MainActor in self?.remoteFailed(error, activation: activation) }
         }
-        services.remote = remote
+        services.server.engine = remote
         generator = remote
         builder = PromptBuilder(counter: ApproximateTokenCounter())
         appState.modelStatus = .ready(name: "\(endpoint.model) at \(endpoint.host)")
@@ -198,10 +211,11 @@ final class ModelController {
     }
 
     private func stopRemote() {
+        remoteActivation += 1
         remoteRetry?.cancel()
         remoteRetry = nil
-        services.remote?.cancel()
-        services.remote = nil
+        services.server.engine?.cancel()
+        services.server.engine = nil
         generator = services.engine
         builder = nil
     }
@@ -218,8 +232,8 @@ final class ModelController {
     /// A failure from an engine for older settings says nothing about the current ones. A failure the user must fix
     /// stays until the settings change or a test in Settings works. Other failures, such as a busy or stopped
     /// server, pause suggestions for a while and then try again.
-    private func remoteFailed(_ error: RemoteError, id: String) {
-        guard id == loadedID, case .ready(let name) = appState.modelStatus else { return }
+    private func remoteFailed(_ error: RemoteError, activation: Int) {
+        guard activation == remoteActivation, case .ready(let name) = appState.modelStatus else { return }
         guard !error.needsUser else {
             appState.modelStatus = .failed(message: error.localizedDescription)
             return
@@ -228,7 +242,7 @@ final class ModelController {
         remoteRetry?.cancel()
         remoteRetry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(60))
-            guard let self, !Task.isCancelled, id == self.loadedID, case .failed = self.appState.modelStatus else { return }
+            guard let self, !Task.isCancelled, activation == self.remoteActivation, case .failed = self.appState.modelStatus else { return }
             self.appState.modelStatus = .ready(name: name)
         }
     }
