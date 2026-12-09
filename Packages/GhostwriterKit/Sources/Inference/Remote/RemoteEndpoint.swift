@@ -47,8 +47,11 @@ public struct RemoteEndpoint: Sendable, Hashable {
     /// The key is stored per host, so a key is only ever sent to the server it was saved for.
     public var host: String { Self.hostKey(of: baseURL) }
 
-    /// A server on this Mac may take no key. Any other server gets no request until it has one.
+    /// A server on this Mac may take no key.
     public var isOnThisMac: Bool { Self.isLoopback(baseURL.host() ?? "") }
+
+    /// Any server that is not on this Mac gets no request, and so none of the user's text, until it has a key.
+    public var mayReceiveText: Bool { !apiKey.isEmpty || isOnThisMac }
 
     public static func validated(_ text: String) throws(RemoteError) -> URL {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -94,6 +97,14 @@ public enum RemoteError: Error, LocalizedError, Equatable {
     case server(status: Int)
     case unreadableResponse
     case unreachable
+
+    /// Failures that only the user can fix in Settings. Trying again with the same settings cannot help.
+    public var needsUser: Bool {
+        switch self {
+        case .missingModel, .invalidURL, .insecureURL, .missingKey, .unauthorized, .notFound: true
+        case .rateLimited, .server, .unreadableResponse, .unreachable: false
+        }
+    }
 
     /// Never includes the server's own error text: it can echo part of the key or of the prompt.
     public var errorDescription: String? {

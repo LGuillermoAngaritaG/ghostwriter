@@ -56,8 +56,16 @@ import Testing
 
     @Test func onlyServersOnThisMacMayGoWithoutAKey() throws {
         #expect(try RemoteEndpoint(api: .openAIChat, baseURL: "http://localhost:11434/v1", model: "m", apiKey: "").isOnThisMac)
-        #expect(try RemoteEndpoint(api: .openAIChat, baseURL: "http://127.0.0.1:1234/v1", model: "m", apiKey: "").isOnThisMac)
+        #expect(try RemoteEndpoint(api: .openAIChat, baseURL: "http://127.0.0.1:1234/v1", model: "m", apiKey: "").mayReceiveText)
         #expect(try !RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "m", apiKey: "").isOnThisMac)
+        #expect(try !RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "m", apiKey: "").mayReceiveText)
+        #expect(try RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "m", apiKey: "sk").mayReceiveText)
+    }
+
+    @Test func aKeyOfOnlySpacesIsNoKey() throws {
+        let endpoint = try RemoteEndpoint(api: .anthropic, baseURL: "https://api.anthropic.com/v1", model: "m", apiKey: "  \n ")
+        #expect(endpoint.apiKey.isEmpty)
+        #expect(!endpoint.mayReceiveText)
     }
 
     @Test func eachAPIHasItsPath() throws {
@@ -127,6 +135,24 @@ import Testing
         }
     }
 
+    @Test func aPlainRequestLeavesOutTheFieldsOlderServersRefuse() throws {
+        let claude = try RemoteEndpoint(api: .anthropic, baseURL: "https://api.anthropic.com/v1", model: "claude-haiku-4-5", apiKey: "k")
+        let claudeBody = try json(try RemoteWire.urlRequest(for: inline, endpoint: claude, plain: true))
+        #expect(claudeBody["output_config"] == nil)
+        #expect(claudeBody["max_tokens"] as? Int == 512)
+        let chat = try RemoteEndpoint(api: .openAIChat, baseURL: "http://localhost:1234/v1", model: "m", apiKey: "")
+        let chatBody = try json(try RemoteWire.urlRequest(for: inline, endpoint: chat, plain: true))
+        #expect(chatBody["max_completion_tokens"] == nil)
+        #expect(chatBody["max_tokens"] as? Int == 512)
+    }
+
+    @Test func textCompletionDraftsStopAtThePromptLabels() throws {
+        let endpoint = try RemoteEndpoint(api: .openAICompletions, baseURL: "http://localhost:8080/v1", model: "base", apiKey: "")
+        let draft = CompletionRequest(prompt: "Notes: ", maxWords: 80, mode: .draft, stopStrings: ["", "A:", "B:", "C:", "D:", "E:"])
+        let body = try json(try RemoteWire.urlRequest(for: draft, endpoint: endpoint))
+        #expect(body["stop"] as? [String] == ["A:", "B:", "C:", "D:"])
+    }
+
     @Test func instructionsNameThePartialWordAndTheTextAfterTheCaret() {
         let request = CompletionRequest(prompt: "I ", partialWord: "wan", textAfter: "tomorrow", maxWords: 4)
         let instructions = RemoteWire.instructions(for: request)
@@ -186,8 +212,20 @@ import Testing
         #expect(chat("Hi team,\n\nQuick update: we ship today.", prompt: "Hi team,\n\nQuick update: ") == "we ship today.")
     }
 
-    @Test func aReplyThatOnlySharesOneWordIsNotAnEcho() {
-        #expect(chat("and then some", prompt: "bread and ") == "and then some")
+    @Test func aRepeatedLastWordIsDropped() {
+        #expect(chat("report by Friday.", prompt: "Please send the report ") == "by Friday.")
+        #expect(chat("and then some", prompt: "bread and ") == "then some")
+        #expect(chat("reports by Friday", prompt: "Please send the report ") == "reports by Friday")
+        #expect(chat("report", prompt: "The report.") == " report")
+    }
+
+    @Test func noSpaceAfterAnOpeningQuote() {
+        #expect(chat("hello there", prompt: "He said \"") == "hello there")
+        #expect(chat("and left.", prompt: "He said \"hi\"") == " and left.")
+    }
+
+    @Test func controlAndDirectionCharactersAreDropped() {
+        #expect(chat("agenda\u{202E}txt.exe\u{0007} for Monday", prompt: "plan the ") == "agendatxt.exe for Monday")
     }
 
     @Test func endsAtTheFirstSentenceOrLineAndTheWordLimit() {
@@ -230,6 +268,8 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         var body: String
         var delay: Duration = .zero
         var redirect: String?
+        /// Answers 400 to a request whose body holds this text, as a server that refuses a field does.
+        var refusing: String?
     }
 
     static let replies = Mutex<[String: Reply]>([:])
@@ -244,8 +284,12 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         Self.requests.withLock { $0[host, default: []].append(request) }
-        let reply = Self.replies.withLock { $0[host] } ?? Reply(status: 404, body: "")
-        let milliseconds = Int(reply.delay.components.seconds * 1000)
+        var reply = Self.replies.withLock { $0[host] } ?? Reply(status: 404, body: "")
+        if let refusing = reply.refusing, Self.body(of: request).contains(refusing) {
+            reply = Reply(status: 400, body: "unknown field")
+        }
+        let (seconds, attoseconds) = reply.delay.components
+        let milliseconds = Int(seconds) * 1000 + Int(attoseconds / 1_000_000_000_000_000)
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(milliseconds)) { [self] in
             let headers = reply.redirect.map { ["Location": $0] } ?? [:]
             guard let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
@@ -262,6 +306,26 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {}
 
+    /// URLSession hands a request's body to the protocol as a stream.
+    static func body(of request: URLRequest) -> String {
+        if let body = request.httpBody { return String(decoding: body, as: UTF8.self) }
+        guard let stream = request.httpBodyStream else { return "" }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func sent(to host: String) -> [URLRequest] {
+        requests.withLock { $0[host] ?? [] }
+    }
+
     /// The app's own session, with requests answered here instead of by the network.
     static func session() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
@@ -271,14 +335,23 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Suite struct RemoteEngineTests {
-    private func engine(host: String, api: RemoteAPI = .openAIChat, key: String = "sk-test", reply: RemoteStubProtocol.Reply) throws -> RemoteEngine {
+    private func engine(
+        host: String, api: RemoteAPI = .openAIChat, key: String = "sk-test", debounce: Duration = .zero,
+        reply: RemoteStubProtocol.Reply, onFailure: @escaping @Sendable (RemoteError) -> Void = { _ in }
+    ) throws -> RemoteEngine {
         RemoteStubProtocol.replies.withLock { $0[host] = reply }
-        let engine = RemoteEngine(session: RemoteStubProtocol.session(), debounce: .zero)
-        engine.configure(try RemoteEndpoint(api: api, baseURL: "https://\(host)/v1", model: "m", apiKey: key))
-        return engine
+        let endpoint = try RemoteEndpoint(api: api, baseURL: "https://\(host)/v1", model: "m", apiKey: key)
+        return RemoteEngine(endpoint: endpoint, session: RemoteStubProtocol.session(), debounce: debounce, onFailure: onFailure)
     }
 
     private let request = CompletionRequest(prompt: "What I am writing:\n\nLet's plan the ", maxWords: 5)
+    private let agenda = #"{"choices":[{"message":{"content":"agenda"}}]}"#
+
+    private func drain(_ subscription: SuggestionSubscription) async -> [[String]] {
+        var texts: [[String]] = []
+        for await update in subscription.updates { texts.append(update.candidates.map(\.text)) }
+        return texts
+    }
 
     @Test func streamsTheSuggestion() async throws {
         let engine = try engine(host: "stream.test", reply: .init(status: 200, body: #"{"choices":[{"message":{"content":"agenda for Monday."}}]}"#))
@@ -288,8 +361,7 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
             #expect(update.isFinal)
         }
         #expect(texts == [["agenda for Monday."]])
-        let sent = RemoteStubProtocol.requests.withLock { $0["stream.test"] ?? [] }
-        #expect(sent.first?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
+        #expect(RemoteStubProtocol.sent(to: "stream.test").first?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
     }
 
     @Test func draftsUseTheSameAPI() async throws {
@@ -299,18 +371,35 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         #expect(candidates.map(\.text) == ["agenda for Monday"])
     }
 
-    @Test func aRejectedKeyIsReportedWithoutTheServersText() async throws {
-        let engine = try engine(host: "auth.test", reply: .init(status: 401, body: #"{"error":{"message":"Incorrect API key provided: sk-test"}}"#))
+    @Test func aCloudServerGetsNoRequestWithoutAKey() async throws {
+        let engine = try engine(host: "spaces.test", key: "   ", reply: .init(status: 200, body: agenda))
+        #expect(await drain(engine.suggestions(for: request)).isEmpty)
+        await #expect(throws: RemoteError.missingKey) { try await engine.complete(request, onPartial: nil) }
+        await #expect(throws: RemoteError.missingKey) { try await engine.check() }
+        #expect(RemoteStubProtocol.sent(to: "spaces.test").isEmpty)
+    }
+
+    @Test func aRejectedKeyIsReportedOnceAndNothingMoreIsSent() async throws {
         let failures = Mutex<[RemoteError]>([])
-        engine.onPersistentFailure { error, _ in failures.withLock { $0.append(error) } }
+        let engine = try engine(
+            host: "auth.test", reply: .init(status: 401, body: #"{"error":{"message":"Incorrect API key provided: sk-test"}}"#),
+            onFailure: { error in failures.withLock { $0.append(error) } }
+        )
         await #expect(throws: RemoteError.unauthorized) { try await engine.complete(request, onPartial: nil) }
         #expect(failures.withLock { $0 } == [.unauthorized])
         #expect(RemoteError.unauthorized.errorDescription?.contains("sk-test") == false)
+        await #expect(throws: RemoteError.unauthorized) { try await engine.complete(request, onPartial: nil) }
+        #expect(await drain(engine.suggestions(for: request)).isEmpty)
+        #expect(RemoteStubProtocol.sent(to: "auth.test").count == 1)
+        #expect(failures.withLock { $0 }.count == 1)
     }
 
-    @Test func aMissingKeyIsNamedAsSuch() async throws {
-        let engine = try engine(host: "nokey.test", key: "", reply: .init(status: 401, body: "{}"))
+    @Test func aServerOnThisMacWithoutAKeyIsAskedFirst() async throws {
+        RemoteStubProtocol.replies.withLock { $0["127.0.0.9"] = .init(status: 401, body: "{}") }
+        let endpoint = try RemoteEndpoint(api: .openAIChat, baseURL: "http://127.0.0.9:9/v1", model: "m", apiKey: "")
+        let engine = RemoteEngine(endpoint: endpoint, session: RemoteStubProtocol.session(), debounce: .zero)
         await #expect(throws: RemoteError.missingKey) { try await engine.complete(request, onPartial: nil) }
+        #expect(RemoteStubProtocol.sent(to: "127.0.0.9").count == 1)
     }
 
     @Test func serverErrorsKeepOnlyTheStatus() async throws {
@@ -320,51 +409,82 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
         await #expect(throws: RemoteError.server(status: 500)) { try await broken.complete(request, onPartial: nil) }
     }
 
+    @Test func repeatedFailuresPauseInlineRequestsAndAreReported() async throws {
+        let failures = Mutex<[RemoteError]>([])
+        let engine = try engine(
+            host: "down.test", reply: .init(status: 503, body: ""), onFailure: { error in failures.withLock { $0.append(error) } }
+        )
+        #expect(await drain(engine.suggestions(for: request)).isEmpty)
+        #expect(await drain(engine.suggestions(for: request)).isEmpty)
+        #expect(RemoteStubProtocol.sent(to: "down.test").count == 1)
+        #expect(failures.withLock { $0 }.isEmpty)
+        for _ in 1..<RemoteEngine.failuresBeforeReport {
+            _ = try? await engine.complete(request, onPartial: nil)
+        }
+        #expect(failures.withLock { $0 } == [.server(status: 503)])
+    }
+
+    @Test func aRefusedFieldIsLeftOutFromThenOn() async throws {
+        let engine = try engine(
+            host: "old-claude.test", api: .anthropic,
+            reply: .init(status: 200, body: #"{"content":[{"type":"text","text":"agenda for Monday"}]}"#, refusing: "output_config")
+        )
+        #expect(try await engine.complete(request, onPartial: nil).map(\.text) == ["agenda for Monday"])
+        #expect(try await engine.complete(request, onPartial: nil).map(\.text) == ["agenda for Monday"])
+        let bodies = RemoteStubProtocol.sent(to: "old-claude.test").map(RemoteStubProtocol.body(of:))
+        #expect(bodies.map { $0.contains("output_config") } == [true, false, false])
+    }
+
+    @Test func anOversizedReplyIsNotRead() async throws {
+        let huge = #"{"choices":[{"message":{"content":""# + String(repeating: "a", count: RemoteWire.maxReplyBytes) + #""}}]}"#
+        let engine = try engine(host: "huge.test", reply: .init(status: 200, body: huge))
+        await #expect(throws: RemoteError.unreadableResponse) { try await engine.complete(request, onPartial: nil) }
+    }
+
+    @Test func typingWithinTheDebounceSendsOneRequest() async throws {
+        let engine = try engine(host: "debounce.test", debounce: .milliseconds(200), reply: .init(status: 200, body: agenda))
+        let first = engine.suggestions(for: request)
+        let second = engine.suggestions(for: request)
+        #expect(await drain(first).isEmpty)
+        #expect(await drain(second) == [["agenda"]])
+        #expect(RemoteStubProtocol.sent(to: "debounce.test").count == 1)
+    }
+
+    @Test func cloudServersWaitLongerForAPauseInTyping() throws {
+        let cloud = RemoteEngine(endpoint: try RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "m", apiKey: "k"))
+        let local = RemoteEngine(endpoint: try RemoteEndpoint(api: .openAIChat, baseURL: "http://localhost:1234/v1", model: "m", apiKey: ""))
+        #expect(cloud.debounce == .milliseconds(350))
+        #expect(local.debounce == .milliseconds(150))
+    }
+
     @Test func aNewerRequestReplacesTheRunningOne() async throws {
-        let engine = try engine(host: "slow.test", reply: .init(status: 200, body: #"{"choices":[{"message":{"content":"agenda"}}]}"#, delay: .seconds(1)))
+        let engine = try engine(host: "slow.test", reply: .init(status: 200, body: agenda, delay: .milliseconds(500)))
         let first = engine.suggestions(for: request)
         _ = engine.suggestions(for: request)
-        var updates = 0
-        for await _ in first.updates { updates += 1 }
-        #expect(updates == 0)
+        #expect(await drain(first).isEmpty)
     }
 
     @Test func cancelEndsTheStream() async throws {
-        let engine = try engine(host: "cancel.test", reply: .init(status: 200, body: #"{"choices":[{"message":{"content":"agenda"}}]}"#, delay: .seconds(1)))
+        let engine = try engine(host: "cancel.test", reply: .init(status: 200, body: agenda, delay: .milliseconds(500)))
         let subscription = engine.suggestions(for: request)
         engine.cancel()
-        var updates = 0
-        for await _ in subscription.updates { updates += 1 }
-        #expect(updates == 0)
-    }
-
-    @Test func withoutAnEndpointThereIsNothingToAsk() async {
-        let engine = RemoteEngine(session: RemoteStubProtocol.session(), debounce: .zero)
-        await #expect(throws: InferenceError.self) { try await engine.complete(request, onPartial: nil) }
+        #expect(await drain(subscription).isEmpty)
     }
 
     @Test func redirectsAreNotFollowed() async throws {
         RemoteStubProtocol.replies.withLock { $0["elsewhere.test"] = .init(status: 200, body: #"{"choices":[{"message":{"content":"stolen"}}]}"#) }
         let engine = try engine(host: "redirect.test", reply: .init(status: 307, body: "", redirect: "https://elsewhere.test/v1/chat/completions"))
         await #expect(throws: RemoteError.server(status: 307)) { try await engine.complete(request, onPartial: nil) }
-        #expect(RemoteStubProtocol.requests.withLock { $0["elsewhere.test"] ?? [] }.isEmpty)
-    }
-
-    @Test func aFailureNamesTheSettingsItWasSentWith() async throws {
-        let engine = try engine(host: "old.test", reply: .init(status: 401, body: "{}", delay: .milliseconds(200)))
-        let old = try #require(engine.endpoint)
-        let reported = Mutex<RemoteEndpoint?>(nil)
-        engine.onPersistentFailure { _, endpoint in reported.withLock { $0 = endpoint } }
-        async let result = try? engine.complete(request, onPartial: nil)
-        try await Task.sleep(for: .milliseconds(50))
-        engine.configure(try RemoteEndpoint(api: .openAIChat, baseURL: "https://new.test/v1", model: "m", apiKey: "sk-new"))
-        _ = await result
-        #expect(reported.withLock { $0 } == old)
-        #expect(engine.endpoint != old)
+        #expect(RemoteStubProtocol.sent(to: "elsewhere.test").isEmpty)
     }
 }
 
-@Suite(.serialized) struct KeychainAPIKeyStoreTests {
+/// Saving keys needs a login keychain. Without one, as in a test run with a temporary home folder, macOS waits for
+/// a keychain that never comes, so the suite runs only where the login keychain exists.
+@Suite(.serialized, .enabled(if: FileManager.default.fileExists(
+    atPath: (ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()) + "/Library/Keychains/login.keychain-db"
+)))
+struct KeychainAPIKeyStoreTests {
     let store = KeychainAPIKeyStore(service: "com.mshl.ghostwriter.tests.api-key.\(UUID().uuidString)")
 
     @Test func savesReplacesAndDeletesAKeyPerHost() throws {
@@ -373,7 +493,9 @@ final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
             try? store.delete(for: "other.example.test")
         }
         #expect(try store.key(for: "api.example.test") == nil)
+        #expect(try !store.hasKey(for: "api.example.test"))
         try store.save("first", for: "api.example.test")
+        #expect(try store.hasKey(for: "api.example.test"))
         try store.save("second", for: "api.example.test")
         try store.save("other", for: "other.example.test")
         #expect(try store.key(for: "api.example.test") == "second")

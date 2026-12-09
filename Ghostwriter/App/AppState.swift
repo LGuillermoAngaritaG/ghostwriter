@@ -149,7 +149,7 @@ final class AppState {
         case .notInstalled:
             issues.append(AttentionIssue(kind: .noModel, title: "No AI model installed yet", severity: .critical))
         case .failed(let message):
-            issues.append(AttentionIssue(kind: .modelFailed, title: "The AI model failed to load: \(message)", severity: .critical))
+            issues.append(AttentionIssue(kind: .modelFailed, title: "The model can\u{2019}t write suggestions: \(message)", severity: .critical))
         case .downloading, .loading, .ready, .unloadedWhileOff:
             break
         }

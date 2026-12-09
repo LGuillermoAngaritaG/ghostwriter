@@ -18,8 +18,6 @@ struct ModelPane: View {
                 ModelInUseRow(model: library.activeModel, status: appState.modelStatus, usesAPI: preferences.remoteAPI != nil)
             }
 
-            APISection()
-
             Section {
                 if library.models.isEmpty {
                     Text("No models are available yet.")
@@ -57,6 +55,8 @@ struct ModelPane: View {
                     }
                 }
             }
+
+            APISection()
         }
         .onAppear(perform: library.refresh)
         .confirmationDialog(
@@ -101,14 +101,17 @@ struct ModelPane: View {
 
 private struct ModelRow: View {
     @Environment(ModelLibrary.self) private var library
+    @Environment(Preferences.self) private var preferences
     let spec: ModelSpec
     let requestDeletion: () -> Void
 
     var body: some View {
         let installed = library.isInstalled(spec)
-        let isActive = library.activeModel?.id == spec.id
+        // With an API in use, no model on this Mac writes, so none shows as in use.
+        let isActive = library.activeModel?.id == spec.id && preferences.remoteAPI == nil
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Button {
+                preferences.remoteAPI = nil
                 library.select(spec)
             } label: {
                 Image(systemName: isActive ? "largecircle.fill.circle" : "circle")
@@ -279,7 +282,7 @@ private struct ModelInUseRow: View {
 }
 
 enum ModelSetting: SettingKey {
-    case modelInUse, source, server, apiModel, apiKey, models, found, ownModels
+    case modelInUse, models, found, ownModels, source, server, apiModel, apiKey
 
     var text: SettingText {
         switch self {

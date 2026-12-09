@@ -127,7 +127,7 @@ enum PersonalizationSetting: SettingKey {
 
     var text: SettingText {
         switch self {
-        case .learn: SettingText("Learn from what you write", subtitle: "Ghostwriter stores the text of fields where it suggests, on this Mac only, and uses it to match your words and style. It never records password fields. Turn recording off per app in Apps or from the menu bar.", keywords: ["record", "history", "style"])
+        case .learn: SettingText("Learn from what you write", subtitle: "Ghostwriter stores the text of fields where it suggests, on this Mac only, and uses it to match your words and style. When suggestions come from an API, parts of it go to that server as context. It never records password fields. Turn recording off per app in Apps or from the menu bar.", keywords: ["record", "history", "style"])
         case .strength: SettingText("Favor your own words", subtitle: "Higher values follow your habits more closely and can occasionally pick a less fitting word.", keywords: ["strength", "personalization"])
         case .name: SettingText("Your name", subtitle: "Used when a suggestion needs your name.", keywords: ["sign-off", "signature"])
         case .instructions: SettingText("Instructions", keywords: ["custom", "prompt", "tone", "about you"])

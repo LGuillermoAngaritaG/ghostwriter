@@ -12,12 +12,11 @@ struct RemoteLiveTests {
     private func engine() throws -> RemoteEngine {
         let environment = ProcessInfo.processInfo.environment
         let api = try #require(environment["GW_LIVE_API"].flatMap(RemoteAPI.init(rawValue:)))
-        let engine = RemoteEngine(debounce: .zero)
-        engine.configure(try RemoteEndpoint(
+        let endpoint = try RemoteEndpoint(
             api: api, baseURL: environment["GW_LIVE_BASE_URL"] ?? api.defaultBaseURL, model: environment["GW_LIVE_MODEL"] ?? "",
             apiKey: environment["GW_LIVE_KEY"] ?? ""
-        ))
-        return engine
+        )
+        return RemoteEngine(endpoint: endpoint, debounce: .zero)
     }
 
     private func suggest(_ request: CompletionRequest, with engine: RemoteEngine, label: String) async throws -> String? {

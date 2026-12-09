@@ -30,9 +30,11 @@ final class AppRuleLibrary {
         return rule
     }
 
-    /// What "Show suggestions" falls back to when the user has not set it for the app.
+    /// What "Show suggestions" falls back to when the user has not set it for the app. A terminal can show secrets,
+    /// so with an API its text goes out only from a terminal the user turned on by hand.
     func defaultCompletions(for bundleID: String) -> Bool {
-        BuiltInAppRules.rule(for: bundleID)?.completionsEnabled ?? (preferences.appScope == .allApps)
+        if preferences.remoteAPI != nil, BuiltInAppRules.isTerminal(bundleID) { return false }
+        return BuiltInAppRules.rule(for: bundleID)?.completionsEnabled ?? (preferences.appScope == .allApps)
     }
 
     func isRecordingAllowed(for bundleID: String) -> Bool {

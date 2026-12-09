@@ -701,13 +701,15 @@ final class CompletionCoordinator {
         let delay: Duration = !forced && BuiltInAppRules.isTerminal(snapshot.app.bundleID) ? .milliseconds(30) : .zero
         generationCount += 1
         let id = generationCount
+        // The request goes to the model or server it was approved for here, even if the source changes meanwhile.
+        let generator = models.generator
         let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: delay)
             } catch {
                 return
             }
-            await self?.generate(for: snapshot, mode: mode, id: id, forced: forced)
+            await self?.generate(for: snapshot, mode: mode, id: id, forced: forced, generator: generator)
             self?.generationFinished(id)
         }
         inFlight = (id, mode, task)
@@ -734,7 +736,9 @@ final class CompletionCoordinator {
         self.inFlight = nil
     }
 
-    private func generate(for snapshot: FieldSnapshot, mode: CompletionRequest.Mode, id: Int, forced: Bool) async {
+    private func generate(
+        for snapshot: FieldSnapshot, mode: CompletionRequest.Mode, id: Int, forced: Bool, generator: any TextGenerator
+    ) async {
         guard let builder = models.builder else { return }
         let keystroke = lastTyping
         let started = ContinuousClock.now
@@ -752,10 +756,12 @@ final class CompletionCoordinator {
             bias: await bias(for: prompt.language),
             stopStrings: BuiltPrompt.stopStrings
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generator === models.generator else { return }
         let promptReady = ContinuousClock.now
         if mode == .inline {
-            await streamSuggestions(for: request, from: snapshot, keystroke: keystroke, preparation: promptReady - started, forced: forced)
+            await streamSuggestions(
+                for: request, from: snapshot, keystroke: keystroke, preparation: promptReady - started, forced: forced, generator: generator
+            )
             return
         }
         var onPartial: (@Sendable (String) -> Void)?
@@ -765,7 +771,7 @@ final class CompletionCoordinator {
             }
         }
         do {
-            let candidates = try await models.generator.complete(request, onPartial: onPartial)
+            let candidates = try await generator.complete(request, onPartial: onPartial)
             let done = ContinuousClock.now
             let stats = models.isRemote ? GenerationStats() : await services.engine.lastStats
             Self.log.info("Timing ms: context \(Self.ms(contextReady - started), privacy: .public), prompt \(Self.ms(promptReady - contextReady), privacy: .public), engine \(Self.ms(done - promptReady), privacy: .public) (prefill \(Int(stats.prefillMilliseconds), privacy: .public), search \(Int(stats.searchMilliseconds), privacy: .public), rerank \(Int(stats.rerankMilliseconds), privacy: .public)), tokens \(stats.reusedTokens, privacy: .public)/\(stats.promptTokens, privacy: .public) reused, \(candidates.count, privacy: .public) candidates")
@@ -780,9 +786,9 @@ final class CompletionCoordinator {
 
     private func streamSuggestions(
         for request: CompletionRequest, from snapshot: FieldSnapshot, keystroke: ContinuousClock.Instant?, preparation: Duration,
-        forced: Bool
+        forced: Bool, generator: any TextGenerator
     ) async {
-        let subscription = models.generator.suggestions(for: request)
+        let subscription = generator.suggestions(for: request)
         var logged = false
         for await update in subscription.updates {
             guard !Task.isCancelled else { return }
@@ -843,11 +849,6 @@ final class CompletionCoordinator {
         guard !appState.isPaused(bundleID: snapshot.app.bundleID) else { return false }
         let rule = rule(for: snapshot)
         guard rule.completionsEnabled != false, isOnEverywhere else { return false }
-        // A terminal can show secrets, so its text goes to an API only from an app the user turned on by hand.
-        if models.isRemote, snapshot.kind == .terminal || BuiltInAppRules.isTerminal(snapshot.app.bundleID),
-           services.appRules.rule(for: snapshot.app.bundleID)?.completionsEnabled != true {
-            return false
-        }
         if forced { return true }
         if isBrieflyPaused { return false }
         if InputSource.current == .inputMethod, !isCommitted(snapshot) { return false }
@@ -1167,7 +1168,8 @@ final class CompletionCoordinator {
     private func accepted(predicting predicted: FieldSnapshot) {
         lastTyping = .now
         scheduleRefresh(after: .milliseconds(40), afterInsertion: true)
-        guard suggestion == nil || !power.prefersEconomy else { return }
+        // An API would answer each accepted word with a new paid request, so the shown rest of the suggestion stays.
+        guard suggestion == nil || !(power.prefersEconomy || models.isRemote) else { return }
         requestCompletion(for: predicted)
     }
 

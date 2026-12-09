@@ -5,6 +5,8 @@ import Security
 /// API keys, one per server host, so a key saved for one server is never sent to another.
 public protocol APIKeyStore: Sendable {
     func key(for host: String) throws -> String?
+    /// Whether a key is saved, without reading it.
+    func hasKey(for host: String) throws -> Bool
     func save(_ key: String, for host: String) throws
     func delete(for host: String) throws
 }
@@ -51,6 +53,17 @@ public struct KeychainAPIKeyStore: APIKeyStore {
             return nil
         default:
             throw APIKeyStoreError.status(status)
+        }
+    }
+
+    public func hasKey(for host: String) throws -> Bool {
+        var query = query(for: host)
+        query[kSecMatchLimit] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        switch status {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return false
+        default: throw APIKeyStoreError.status(status)
         }
     }
 

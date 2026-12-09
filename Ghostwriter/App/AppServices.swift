@@ -13,7 +13,9 @@ final class AppServices {
 
     let memory: MemoryStore?
     let engine = CompletionEngine()
-    let remote = RemoteEngine()
+    /// The API engine in use, made anew for each change of the API settings. Nil while the model on this Mac writes.
+    var remote: RemoteEngine?
+    let remoteSession = RemoteEngine.makeSession()
     let apiKeys: any APIKeyStore = KeychainAPIKeyStore()
     let downloader: ModelDownloader
     let assistant = WritingAssistant()

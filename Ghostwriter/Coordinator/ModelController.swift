@@ -24,6 +24,7 @@ final class ModelController {
     private var memoryPressure: DispatchSourceMemoryPressure?
     private var memoryIsCritical = false
     private var usesRemote = false
+    private var remoteRetry: Task<Void, Never>?
 
     init(services: AppServices, appState: AppState, preferences: Preferences, power: PowerMonitor) {
         self.services = services
@@ -35,9 +36,6 @@ final class ModelController {
 
     func start() {
         services.models.onActiveModelChange = { [weak self] _ in self?.reconcile() }
-        services.remote.onPersistentFailure { [weak self] error, endpoint in
-            Task { @MainActor in self?.remoteFailed(error, endpoint: endpoint) }
-        }
         watchMemoryPressure()
         followBatteryPreference()
         followSuggestionSwitch()
@@ -107,9 +105,7 @@ final class ModelController {
         }
         if usesRemote {
             usesRemote = false
-            services.remote.configure(nil)
-            generator = services.engine
-            builder = nil
+            stopRemote()
             loadedID = nil
             appState.modelStatus = .notInstalled
         }
@@ -173,12 +169,13 @@ final class ModelController {
             let host = RemoteEndpoint.hostKey(of: try RemoteEndpoint.validated(preferences.remoteBaseURL))
             let key = try services.apiKeys.key(for: host) ?? ""
             endpoint = try RemoteEndpoint(api: api, baseURL: preferences.remoteBaseURL, model: preferences.remoteModel, apiKey: key)
-            // Choosing a source or preset applies it at once. Without this, the first suggestion would send the
-            // user's text to a cloud server that can only refuse it.
-            guard !key.isEmpty || endpoint.isOnThisMac else { throw RemoteError.missingKey }
+            guard endpoint.mayReceiveText else { throw RemoteError.missingKey }
         } catch {
-            services.remote.configure(nil)
-            loadedID = nil
+            let id = "invalid \(error.localizedDescription) \(appState.remoteRevision)"
+            guard id != loadedID else { return }
+            loadedID = id
+            stopRemote()
+            unloadLocalModel()
             appState.modelStatus = .failed(message: error.localizedDescription)
             Self.log.error("The API settings are not usable: \(error.localizedDescription, privacy: .public)")
             return
@@ -186,24 +183,52 @@ final class ModelController {
         let id = "remote \(api.rawValue) \(endpoint.url.absoluteString) \(endpoint.model) \(appState.remoteRevision)"
         guard id != loadedID else { return }
         loadedID = id
-        loadTask?.cancel()
-        let previous = loadTask
-        loadTask = Task { [engine = services.engine] in
-            await previous?.value
-            await engine.unload()
+        stopRemote()
+        unloadLocalModel()
+        let remote = RemoteEngine(endpoint: endpoint, session: services.remoteSession) { [weak self] error in
+            Task { @MainActor in self?.remoteFailed(error, id: id) }
         }
-        services.remote.configure(endpoint)
-        generator = services.remote
+        services.remote = remote
+        generator = remote
         builder = PromptBuilder(counter: ApproximateTokenCounter())
         appState.modelStatus = .ready(name: "\(endpoint.model) at \(endpoint.host)")
         Self.log.info("Using the API at \(endpoint.host, privacy: .public)")
         onReady?()
     }
 
-    /// A failure for settings that have changed since the request was sent says nothing about the new ones.
-    private func remoteFailed(_ error: RemoteError, endpoint: RemoteEndpoint) {
-        guard isRemote, services.remote.endpoint == endpoint else { return }
-        loadedID = nil
-        appState.modelStatus = .failed(message: error.localizedDescription)
+    private func stopRemote() {
+        remoteRetry?.cancel()
+        remoteRetry = nil
+        services.remote?.cancel()
+        services.remote = nil
+        generator = services.engine
+        builder = nil
+    }
+
+    private func unloadLocalModel() {
+        loadTask?.cancel()
+        let previous = loadTask
+        loadTask = Task { [engine = services.engine] in
+            await previous?.value
+            await engine.unload()
+        }
+    }
+
+    /// A failure from an engine for older settings says nothing about the current ones. A failure the user must fix
+    /// stays until the settings change or a test in Settings works. Other failures, such as a busy or stopped
+    /// server, pause suggestions for a while and then try again.
+    private func remoteFailed(_ error: RemoteError, id: String) {
+        guard id == loadedID, case .ready(let name) = appState.modelStatus else { return }
+        guard !error.needsUser else {
+            appState.modelStatus = .failed(message: error.localizedDescription)
+            return
+        }
+        appState.modelStatus = .failed(message: "\(error.localizedDescription) Ghostwriter tries again in a minute.")
+        remoteRetry?.cancel()
+        remoteRetry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard let self, !Task.isCancelled, id == self.loadedID, case .failed = self.appState.modelStatus else { return }
+            self.appState.modelStatus = .ready(name: name)
+        }
     }
 }

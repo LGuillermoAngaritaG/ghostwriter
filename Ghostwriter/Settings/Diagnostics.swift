@@ -15,6 +15,7 @@ enum Diagnostics {
             macOS \(ProcessInfo.processInfo.operatingSystemVersionString.replacing("Version ", with: ""))
             Mac: \(macModel), \(hardware.chip.isEmpty ? "Apple silicon" : hardware.chip), \(hardware.memoryGB) GB
             Model: \(models.activeModel?.displayName ?? "none"), \(appState.modelStatus.diagnosticLabel)
+            Source: \(source(preferences))
             New context without room to stage: \(services.engine.inPlaceStagingCount) since launch
             Accessibility: \(onOff(appState.accessibilityGranted)), Screen Recording: \(onOff(appState.screenRecordingGranted)), \
             Paste from other apps: \(onOff(appState.clipboardAccessAllowed)), macOS inline predictions: \(onOff(appState.macOSPredictionsEnabled))
@@ -35,6 +36,13 @@ enum Diagnostics {
     }
 
     private static func onOff(_ value: Bool) -> String { value ? "on" : "off" }
+
+    /// The API and the server's host, never the key or the full address.
+    private static func source(_ preferences: Preferences) -> String {
+        guard let api = preferences.remoteAPI else { return "this Mac" }
+        let host = (try? RemoteEndpoint.validated(preferences.remoteBaseURL)).map(RemoteEndpoint.hostKey(of:)) ?? "invalid address"
+        return "\(api.rawValue) at \(host)"
+    }
 
     private static var macModel: String {
         var size = 0

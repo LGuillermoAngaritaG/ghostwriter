@@ -4,6 +4,9 @@ import Foundation
 enum RemoteWire {
     static let anthropicVersion = "2026-10-21"
 
+    /// A suggestion is a few words and a draft a paragraph, so a larger reply is not a real answer.
+    static let maxReplyBytes = 256 * 1024
+
     static let chatInstructions = """
         You are the autocomplete in a text field. The user's message holds some context and then the text being \
         written, which ends at the cursor. Reply with only the text that comes next at the cursor, as the writer \
@@ -13,7 +16,8 @@ enum RemoteWire {
 
     // MARK: Requests
 
-    static func urlRequest(for request: CompletionRequest, endpoint: RemoteEndpoint) throws -> URLRequest {
+    /// `plain` leaves out the fields that older models and some compatible servers refuse.
+    static func urlRequest(for request: CompletionRequest, endpoint: RemoteEndpoint, plain: Bool = false) throws -> URLRequest {
         var urlRequest = URLRequest(url: endpoint.url, timeoutInterval: request.mode == .draft ? 60 : 15)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -29,19 +33,22 @@ enum RemoteWire {
         if endpoint.api == .anthropic {
             urlRequest.setValue(anthropicVersion, forHTTPHeaderField: "anthropic-version")
         }
-        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body(for: request, endpoint: endpoint), options: [.sortedKeys])
+        let body = body(for: request, endpoint: endpoint, plain: plain)
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return urlRequest
     }
 
-    static func body(for request: CompletionRequest, endpoint: RemoteEndpoint) -> [String: Any] {
+    static func body(for request: CompletionRequest, endpoint: RemoteEndpoint, plain: Bool = false) -> [String: Any] {
         switch endpoint.api {
         case .openAICompletions:
+            // A base model runs on into the prompt's own labels, so a draft stops at them (OpenAI takes four).
+            let stop = request.mode == .inline ? ["\n"] : Array(request.stopStrings.filter { !$0.isEmpty }.prefix(4))
             var body: [String: Any] = [
                 "model": endpoint.model,
                 "prompt": continuationPrompt(for: request).prompt,
                 "max_tokens": request.maxWords * 4 + 16,
             ]
-            if request.mode == .inline { body["stop"] = ["\n"] }
+            if !stop.isEmpty { body["stop"] = stop }
             return body
         case .openAIChat:
             return [
@@ -50,17 +57,20 @@ enum RemoteWire {
                     ["role": "system", "content": instructions(for: request)],
                     ["role": "user", "content": request.prompt],
                 ],
-                "max_completion_tokens": chatTokenLimit(for: request),
+                // Servers that predate `max_completion_tokens` take only `max_tokens`.
+                (plain ? "max_tokens" : "max_completion_tokens"): chatTokenLimit(for: request),
             ]
         case .anthropic:
-            return [
+            var body: [String: Any] = [
                 "model": endpoint.model,
                 "system": instructions(for: request),
                 "messages": [["role": "user", "content": request.prompt]],
                 "max_tokens": chatTokenLimit(for: request),
-                // Autocomplete needs an answer in well under a second; current models think less at low effort.
-                "output_config": ["effort": "low"],
             ]
+            // Autocomplete needs an answer in well under a second; current models think less at low effort. Older
+            // models refuse the field.
+            if !plain { body["output_config"] = ["effort": "low"] }
+            return body
         }
     }
 
@@ -140,6 +150,7 @@ enum RemoteWire {
     /// The text to insert after the partial word, cut the way the local engine cuts its candidates; nil when the
     /// reply holds nothing usable.
     static func suggestion(from reply: String, for request: CompletionRequest, api: RemoteAPI) -> String? {
+        let reply = withoutControlCharacters(reply)
         let continuation = switch api {
         case .openAICompletions: textContinuation(reply, spaces: continuationPrompt(for: request).spaces)
         case .openAIChat, .anthropic: chatContinuation(reply, request: request)
@@ -181,11 +192,43 @@ enum RemoteWire {
         } else if !request.partialWord.isEmpty {
             guard text.lowercased().hasPrefix(request.partialWord.lowercased()) else { return nil }
             text = text.dropFirst(request.partialWord.count)
+        } else if let repeated = repeatedWordLength(of: text, textBefore: request.prompt) {
+            text = text.dropFirst(repeated).drop { $0.isWhitespace }
         }
         guard request.partialWord.isEmpty, let last = request.prompt.last, let first = text.first else { return String(text) }
         let needsSpace = !last.isWhitespace && closingPunctuation.contains(last) && TextRules.isWordCharacter(first)
-            && !TextRules.isCJK(first)
+            && !TextRules.isCJK(first) && !(last == "\"" && opensQuote(request.prompt))
         return needsSpace ? " " + text : String(text)
+    }
+
+    /// The length of the reply's first word when it only repeats the last word before the caret, which would read
+    /// "the report report".
+    static func repeatedWordLength(of reply: Substring, textBefore: String) -> Int? {
+        guard textBefore.last?.isWhitespace == true else { return nil }
+        let before = TextRules.trimmingTrailingWhitespace(textBefore)
+        guard let start = TextRules.wordStarts(before).last else { return nil }
+        let word = before[start...]
+        guard word.count >= 2, word.allSatisfy(TextRules.isWordCharacter), reply.lowercased().hasPrefix(word.lowercased()),
+              reply.dropFirst(word.count).first.map(TextRules.isWordCharacter) != true
+        else { return nil }
+        return word.count
+    }
+
+    /// Whether the straight quote that ends the text opens a quotation: it is the odd one on its line.
+    static func opensQuote(_ text: String) -> Bool {
+        let line = text.split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
+        return line.filter { $0 == "\"" }.count % 2 == 1
+    }
+
+    /// Drops control characters other than line breaks and tabs, and the invisible marks that reorder text, so a
+    /// reply cannot insert text that reads differently from how it shows.
+    static func withoutControlCharacters(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
+            if scalar == "\n" || scalar == "\t" { return true }
+            if scalar.properties.generalCategory == .control { return false }
+            return !(0x202A...0x202E).contains(scalar.value) && !(0x2066...0x2069).contains(scalar.value)
+                && scalar.value != 0x200E && scalar.value != 0x200F
+        }))
     }
 
     /// The length of the longest end of the text before the caret, two words or more, that the reply repeats first.

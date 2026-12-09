@@ -2,12 +2,14 @@ import Inference
 import SwiftUI
 
 /// Where suggestions come from: the model on this Mac, or a model behind an API (OpenAI, Anthropic, or a server
-/// such as Ollama, LM Studio or llama.cpp). Address and model apply together with the key, from Apply.
+/// such as Ollama, LM Studio or llama.cpp). Source, address, model and key apply together, from Apply, so text never
+/// goes to a server with half of its settings. Going back to the model on this Mac applies at once.
 struct APISection: View {
     @Environment(Preferences.self) private var preferences
     @Environment(AppServices.self) private var services
     @Environment(AppState.self) private var appState
 
+    @State private var api: RemoteAPI?
     @State private var address = ""
     @State private var model = ""
     @State private var key = ""
@@ -26,7 +28,7 @@ struct APISection: View {
                 }
                 .frame(width: 300)
             }
-            if preferences.remoteAPI != nil {
+            if api != nil {
                 SettingRow(ModelSetting.server) {
                     HStack {
                         TextField("Server address", text: $address, prompt: Text(RemoteAPI.openAIChat.defaultBaseURL))
@@ -74,34 +76,43 @@ struct APISection: View {
         } header: {
             Text("Source")
         } footer: {
-            if preferences.remoteAPI != nil {
+            if api != nil {
                 Text("""
-                    The text you type and the context Ghostwriter reads (window text, copied text, your earlier \
-                    writing) are sent to this server with each suggestion. Plain HTTP is allowed only for a server on \
-                    this Mac. Terminals are left out unless you turn suggestions on for them in Apps. Typo fixes then come from \
-                    the spell checker alone, and proofreading needs Apple Intelligence.
+                    The text you type and the context Ghostwriter reads (window text, copied text, and earlier writing \
+                    recorded in any app) are sent to this server with each suggestion. Plain HTTP is allowed only for a \
+                    server on this Mac. Terminals are left out unless you turn suggestions on for them in Apps. Typo \
+                    fixes then come from the spell checker alone, and proofreading needs Apple Intelligence.
                     """)
             }
         }
         .onAppear(perform: load)
         .onChange(of: preferences.remoteAPI) { load() }
-        .onChange(of: address) { refreshSavedKey() }
+        .onChange(of: address) { old, new in
+            // A key typed for one server must not be saved for another.
+            if host(of: old) != host(of: new) { key = "" }
+            refreshSavedKey()
+        }
     }
 
     private var source: Binding<RemoteAPI?> {
         Binding {
-            preferences.remoteAPI
-        } set: { api in
-            let defaults = RemoteAPI.allCases.map(\.defaultBaseURL)
-            if let api, preferences.remoteBaseURL.isEmpty || defaults.contains(preferences.remoteBaseURL) {
-                preferences.remoteBaseURL = api.defaultBaseURL
+            api
+        } set: { newAPI in
+            guard let newAPI else {
+                preferences.remoteAPI = nil
+                load()
+                return
             }
-            preferences.remoteAPI = api
+            if address.isEmpty || RemoteAPI.allCases.map(\.defaultBaseURL).contains(address) {
+                address = newAPI.defaultBaseURL
+            }
+            api = newAPI
+            message = nil
         }
     }
 
     private var modelPrompt: String {
-        switch preferences.remoteAPI {
+        switch api {
         case .anthropic: "claude-opus-5-5"
         case .openAICompletions: "the model the server loaded"
         case .openAIChat, nil: "for example gpt-5.6-terra or llama3.2"
@@ -109,18 +120,19 @@ struct APISection: View {
     }
 
     private var keySubtitle: String {
-        "Stored in your login keychain for \(hostOfAddress ?? "this server") only, never in the preferences file. Leave it empty for a server on this Mac that needs none."
+        "Stored in your login keychain for \(host(of: address) ?? "this server") only, never in the preferences file. Leave it empty for a server on this Mac that needs none."
     }
 
-    private var hostOfAddress: String? {
+    private func host(of address: String) -> String? {
         (try? RemoteEndpoint.validated(address)).map(RemoteEndpoint.hostKey(of:))
     }
 
     private var isEdited: Bool {
-        address != preferences.remoteBaseURL || model != preferences.remoteModel || !key.isEmpty
+        api != preferences.remoteAPI || address != preferences.remoteBaseURL || model != preferences.remoteModel || !key.isEmpty
     }
 
     private func load() {
+        api = preferences.remoteAPI
         address = preferences.remoteBaseURL
         model = preferences.remoteModel
         key = ""
@@ -129,12 +141,12 @@ struct APISection: View {
     }
 
     private func refreshSavedKey() {
-        guard let host = hostOfAddress else {
+        guard let host = host(of: address) else {
             hasSavedKey = false
             return
         }
         do {
-            hasSavedKey = try services.apiKeys.key(for: host) != nil
+            hasSavedKey = try services.apiKeys.hasKey(for: host)
         } catch {
             hasSavedKey = false
             message = (error.localizedDescription, true)
@@ -142,39 +154,36 @@ struct APISection: View {
     }
 
     private func apply(_ preset: Preset) {
-        preferences.remoteBaseURL = preset.address
-        preferences.remoteAPI = preset.api
-        load()
+        api = preset.api
+        address = preset.address
+        message = nil
     }
 
+    /// Checks the settings, saves a new key for the server's host, then applies source, address and model together.
+    /// A server that is not on this Mac needs a key before anything is applied.
     private func applyChanges() {
-        let host: String
+        guard let api else { return }
+        let newKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint: RemoteEndpoint
         do {
-            host = RemoteEndpoint.hostKey(of: try RemoteEndpoint.validated(address))
+            endpoint = try RemoteEndpoint(api: api, baseURL: address, model: model, apiKey: newKey)
+            if newKey.isEmpty, !endpoint.isOnThisMac, try !services.apiKeys.hasKey(for: endpoint.host) {
+                throw RemoteError.missingKey
+            }
+            if !newKey.isEmpty { try services.apiKeys.save(newKey, for: endpoint.host) }
         } catch {
             message = (error.localizedDescription, true)
             return
         }
-        if !key.isEmpty {
-            do {
-                try services.apiKeys.save(key, for: host)
-            } catch {
-                message = (error.localizedDescription, true)
-                return
-            }
-            key = ""
-            appState.remoteRevision += 1
-        }
+        if !newKey.isEmpty { appState.remoteRevision += 1 }
         preferences.remoteBaseURL = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        preferences.remoteModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        address = preferences.remoteBaseURL
-        model = preferences.remoteModel
-        refreshSavedKey()
-        message = nil
+        preferences.remoteModel = endpoint.model
+        preferences.remoteAPI = api
+        load()
     }
 
     private func removeKey() {
-        guard let host = hostOfAddress else { return }
+        guard let host = host(of: address) else { return }
         do {
             try services.apiKeys.delete(for: host)
             appState.remoteRevision += 1
@@ -185,9 +194,10 @@ struct APISection: View {
         refreshSavedKey()
     }
 
-    /// A test that works after a failure puts the API back in use.
+    /// Tests the settings in use. A result that arrives after they changed is about other settings, so it is
+    /// dropped. A test that works after a failure puts the API back in use.
     private func check() {
-        guard services.remote.endpoint != nil else {
+        guard let engine = services.remote else {
             if case .failed(let reason) = appState.modelStatus { message = (reason, true) }
             return
         }
@@ -195,13 +205,16 @@ struct APISection: View {
         message = nil
         Task {
             defer { isChecking = false }
+            let result: (text: String, isError: Bool)
             do {
-                let text = try await services.remote.check()
-                message = text.isEmpty ? ("The server answered without a suggestion.", true) : ("Works: \u{201C}\(text)\u{201D}", false)
-                if case .failed = appState.modelStatus { appState.remoteRevision += 1 }
+                let text = try await engine.check()
+                result = text.isEmpty ? ("The server answered without a suggestion.", true) : ("Works: \u{201C}\(text)\u{201D}", false)
             } catch {
-                message = (error.localizedDescription, true)
+                result = (error.localizedDescription, true)
             }
+            guard services.remote === engine, !isEdited else { return }
+            message = result
+            if !result.isError, case .failed = appState.modelStatus { appState.remoteRevision += 1 }
         }
     }
 }

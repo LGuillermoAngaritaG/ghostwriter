@@ -42,7 +42,11 @@ struct PrivacyPane: View {
                     Button("Show in Finder", action: services.models.revealModelsFolder)
                 }
             } footer: {
-                Text("Ghostwriter connects to the internet only to download models and check for updates.")
+                if preferences.remoteAPI != nil {
+                    Text("Ghostwriter connects to the internet to download models, to check for updates, and to send what you type and its context to the API server chosen in Model.")
+                } else {
+                    Text("Ghostwriter connects to the internet only to download models and check for updates.")
+                }
             }
 
             Section {
