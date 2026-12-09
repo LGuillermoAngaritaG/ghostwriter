@@ -1,15 +1,15 @@
 import Inference
 import SwiftUI
 
-/// Where suggestions come from: the model on this Mac, or a model behind an API (OpenAI, Anthropic, or a server
-/// such as Ollama, LM Studio or llama.cpp). Source, address, model and key apply together, from Apply, so text never
-/// goes to a server with half of its settings. Going back to the model on this Mac applies at once.
+/// The settings of the Server source: a model behind an API (OpenAI, Anthropic, or a server such as Ollama, LM Studio
+/// or llama.cpp). API, address, model and key apply together, from Apply, so text never goes to a server with half of
+/// its settings.
 struct APISection: View {
     @Environment(Preferences.self) private var preferences
     @Environment(AppServices.self) private var services
     @Environment(AppState.self) private var appState
 
-    @State private var api: RemoteAPI?
+    @State private var api: RemoteAPI = .openAIChat
     @State private var address = ""
     @State private var model = ""
     @State private var key = ""
@@ -19,74 +19,68 @@ struct APISection: View {
 
     var body: some View {
         Section {
-            SettingRow(ModelSetting.source) {
-                Picker(ModelSetting.source.text.title, selection: source) {
-                    Text("The model on this Mac").tag(RemoteAPI?.none)
-                    Text("OpenAI or a compatible server (chat)").tag(RemoteAPI?.some(.openAIChat))
-                    Text("A server that continues text (completions)").tag(RemoteAPI?.some(.openAICompletions))
-                    Text("Anthropic").tag(RemoteAPI?.some(.anthropic))
+            SettingRow(ModelSetting.apiType) {
+                Picker(ModelSetting.apiType.text.title, selection: apiType) {
+                    Text("OpenAI or a compatible server (chat)").tag(RemoteAPI.openAIChat)
+                    Text("A server that continues text (completions)").tag(RemoteAPI.openAICompletions)
+                    Text("Anthropic").tag(RemoteAPI.anthropic)
                 }
                 .frame(width: 300)
             }
-            if api != nil {
-                SettingRow(ModelSetting.server) {
-                    HStack {
-                        TextField("Server address", text: $address, prompt: Text(RemoteAPI.openAIChat.defaultBaseURL))
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 260)
-                        Menu("Presets") {
-                            ForEach(Preset.all) { preset in
-                                Button(preset.name) { apply(preset) }
-                            }
-                        }
-                        .fixedSize()
-                    }
-                }
-                SettingRow(ModelSetting.apiModel) {
-                    TextField("Model", text: $model, prompt: Text(modelPrompt))
+            SettingRow(ModelSetting.server) {
+                HStack {
+                    TextField("Server address", text: $address, prompt: Text(RemoteAPI.openAIChat.defaultBaseURL))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 260)
-                }
-                SettingRow(ModelSetting.apiKey, subtitle: keySubtitle) {
-                    HStack {
-                        SecureField("API key", text: $key, prompt: Text(hasSavedKey ? "Saved in the keychain" : "Paste the key"))
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 200)
-                        if hasSavedKey {
-                            Button("Remove", role: .destructive, action: removeKey)
+                    Menu("Presets") {
+                        ForEach(Preset.all) { preset in
+                            Button(preset.name) { apply(preset) }
                         }
                     }
+                    .fixedSize()
                 }
+            }
+            SettingRow(ModelSetting.apiModel) {
+                TextField("Model", text: $model, prompt: Text(modelPrompt))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 260)
+            }
+            SettingRow(ModelSetting.apiKey, subtitle: keySubtitle) {
                 HStack {
-                    if let message {
-                        Label(message.text, systemImage: message.isError ? "exclamationmark.triangle" : "checkmark.circle")
-                            .foregroundStyle(message.isError ? .red : .green)
-                            .font(.callout)
-                            .lineLimit(3)
+                    SecureField("API key", text: $key, prompt: Text(hasSavedKey ? "Saved in the keychain" : "Paste the key"))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                    if hasSavedKey {
+                        Button("Remove", role: .destructive, action: removeKey)
                     }
-                    Spacer()
-                    if isChecking { ProgressView().controlSize(.small) }
-                    Button("Test", action: check)
-                        .disabled(isChecking || isEdited)
-                        .help(isEdited ? "Apply the changes first" : "Ask the server for a short suggestion")
-                    Button("Apply", action: applyChanges)
-                        .disabled(!isEdited)
                 }
+            }
+            HStack {
+                if let message {
+                    Label(message.text, systemImage: message.isError ? "exclamationmark.triangle" : "checkmark.circle")
+                        .foregroundStyle(message.isError ? .red : .green)
+                        .font(.callout)
+                        .lineLimit(3)
+                }
+                Spacer()
+                if isChecking { ProgressView().controlSize(.small) }
+                Button("Test", action: check)
+                    .disabled(isChecking || isEdited)
+                    .help(isEdited ? "Apply the changes first" : "Ask the server for a short suggestion")
+                Button("Apply", action: applyChanges)
+                    .disabled(!isEdited)
             }
         } header: {
-            Text("Source")
+            Text("Server")
         } footer: {
-            if api != nil {
-                Text("""
-                    The text you type and the context Ghostwriter reads (window text, copied text, and earlier writing \
-                    recorded in any app) are sent to this server with each suggestion. Plain HTTP is allowed only for a \
-                    server on this Mac. Terminals are left out unless you turn suggestions on for them in Apps. Typo \
-                    fixes then come from the spell checker alone, and proofreading needs Apple Intelligence.
-                    """)
-            }
+            Text("""
+                The text you type and the context Ghostwriter reads (window text, copied text, and earlier writing \
+                recorded in any app) are sent to this server with each suggestion. Plain HTTP is allowed only for a \
+                server on this Mac. Terminals are left out unless you turn suggestions on for them in Apps. Typo \
+                fixes then come from the spell checker alone, and proofreading needs Apple Intelligence.
+                """)
         }
         .onAppear(perform: load)
-        .onChange(of: preferences.remoteAPI) { load() }
         .onChange(of: address) { old, new in
             // A key typed for one server must not be saved for another.
             if host(of: old) != host(of: new) { key = "" }
@@ -94,15 +88,10 @@ struct APISection: View {
         }
     }
 
-    private var source: Binding<RemoteAPI?> {
+    private var apiType: Binding<RemoteAPI> {
         Binding {
             api
         } set: { newAPI in
-            guard let newAPI else {
-                preferences.remoteAPI = nil
-                load()
-                return
-            }
             if address.isEmpty || RemoteAPI.allCases.map(\.defaultBaseURL).contains(address) {
                 address = newAPI.defaultBaseURL
             }
@@ -115,7 +104,7 @@ struct APISection: View {
         switch api {
         case .anthropic: "claude-opus-5-5"
         case .openAICompletions: "the model the server loaded"
-        case .openAIChat, nil: "for example gpt-5.6-terra or llama3.2"
+        case .openAIChat: "for example gpt-5.6-terra or llama3.2"
         }
     }
 
@@ -128,7 +117,7 @@ struct APISection: View {
     }
 
     private var isEdited: Bool {
-        api != preferences.remoteAPI || address != preferences.remoteBaseURL || model != preferences.remoteModel || !key.isEmpty
+        preferences.modelSource != .server || api != preferences.remoteAPI || address != preferences.remoteBaseURL || model != preferences.remoteModel || !key.isEmpty
     }
 
     private func load() {
@@ -159,10 +148,9 @@ struct APISection: View {
         message = nil
     }
 
-    /// Checks the settings, saves a new key for the server's host, then applies source, address and model together.
-    /// A server that is not on this Mac needs a key before anything is applied.
+    /// Checks the settings, saves a new key for the server's host, then applies API, address and model together and
+    /// puts the server in use. A server that is not on this Mac needs a key before anything is applied.
     private func applyChanges() {
-        guard let api else { return }
         let newKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let endpoint: RemoteEndpoint
         do {
@@ -179,6 +167,7 @@ struct APISection: View {
         preferences.remoteBaseURL = address.trimmingCharacters(in: .whitespacesAndNewlines)
         preferences.remoteModel = endpoint.model
         preferences.remoteAPI = api
+        preferences.modelSource = .server
         load()
     }
 

@@ -11,54 +11,38 @@ struct ModelPane: View {
     @State private var isShowingDeletionError = false
     @State private var useError: String?
     @State private var isShowingUseError = false
+    /// The source shown below the switch. Local model applies at once; Server waits for Apply in its section, so no
+    /// text goes to a server before its settings are complete.
+    @State private var source: ModelSource = .local
 
     var body: some View {
         SettingsPaneView(pane: .model) {
             Section {
-                ModelInUseRow(model: library.activeModel, status: appState.modelStatus, usesAPI: preferences.remoteAPI != nil)
-            }
-
-            Section {
-                if library.models.isEmpty {
-                    Text("No models are available yet.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(library.models) { spec in
-                    ModelRow(spec: spec) {
-                        pendingDeletion = spec
-                        isConfirmingDeletion = true
+                ModelInUseRow(model: library.activeModel, status: appState.modelStatus, usesServer: preferences.modelSource == .server)
+                SettingRow(ModelSetting.source) {
+                    Picker(ModelSetting.source.text.title, selection: sourceChoice) {
+                        ForEach(ModelSource.allCases) { Text($0.title).tag($0) }
                     }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
-            } header: {
-                Text("Models")
-                    .settingsSearchTarget(ModelSetting.models)
             } footer: {
-                HardwareSummary(hardware: library.hardware)
-            }
-
-            if !library.foundModels.isEmpty {
-                Section {
-                    ForEach(library.foundModels) { found in
-                        FoundModelRow(found: found) { use(found) }
-                    }
-                } header: {
-                    Text("Found on this Mac")
-                        .settingsSearchTarget(ModelSetting.found)
+                if source == .server, preferences.modelSource == .local {
+                    Text("The local model stays in use until you click Apply below.")
                 }
             }
 
-            Section {
-                SettingRow(ModelSetting.ownModels) {
-                    HStack {
-                        Button("Show Folder", action: library.revealModelsFolder)
-                        Button("Refresh", action: library.refresh)
-                    }
-                }
+            if source == .local {
+                localModelSections
+            } else {
+                APISection()
             }
-
-            APISection()
         }
-        .onAppear(perform: library.refresh)
+        .onAppear {
+            source = preferences.modelSource
+            library.refresh()
+        }
+        .onChange(of: preferences.modelSource) { source = preferences.modelSource }
         .confirmationDialog(
             "Delete \(pendingDeletion?.displayName ?? "this model")?",
             isPresented: $isConfirmingDeletion,
@@ -77,6 +61,57 @@ struct ModelPane: View {
             Button("OK") {}
         } message: {
             Text(useError ?? "")
+        }
+    }
+
+    /// Choosing the local model applies at once: it sends nothing anywhere.
+    private var sourceChoice: Binding<ModelSource> {
+        Binding {
+            source
+        } set: { choice in
+            source = choice
+            if choice == .local { preferences.modelSource = .local }
+        }
+    }
+
+    /// The current Ghostwriter setup: a model file on this Mac.
+    @ViewBuilder private var localModelSections: some View {
+        Section {
+            if library.models.isEmpty {
+                Text("No models are available yet.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(library.models) { spec in
+                ModelRow(spec: spec) {
+                    pendingDeletion = spec
+                    isConfirmingDeletion = true
+                }
+            }
+        } header: {
+            Text("Models")
+                .settingsSearchTarget(ModelSetting.models)
+        } footer: {
+            HardwareSummary(hardware: library.hardware)
+        }
+
+        if !library.foundModels.isEmpty {
+            Section {
+                ForEach(library.foundModels) { found in
+                    FoundModelRow(found: found) { use(found) }
+                }
+            } header: {
+                Text("Found on this Mac")
+                    .settingsSearchTarget(ModelSetting.found)
+            }
+        }
+
+        Section {
+            SettingRow(ModelSetting.ownModels) {
+                HStack {
+                    Button("Show Folder", action: library.revealModelsFolder)
+                    Button("Refresh", action: library.refresh)
+                }
+            }
         }
     }
 
@@ -101,17 +136,14 @@ struct ModelPane: View {
 
 private struct ModelRow: View {
     @Environment(ModelLibrary.self) private var library
-    @Environment(Preferences.self) private var preferences
     let spec: ModelSpec
     let requestDeletion: () -> Void
 
     var body: some View {
         let installed = library.isInstalled(spec)
-        // With an API in use, no model on this Mac writes, so none shows as in use.
-        let isActive = library.activeModel?.id == spec.id && preferences.remoteAPI == nil
+        let isActive = library.activeModel?.id == spec.id
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Button {
-                preferences.remoteAPI = nil
                 library.select(spec)
             } label: {
                 Image(systemName: isActive ? "largecircle.fill.circle" : "circle")
@@ -233,7 +265,7 @@ private struct HardwareSummary: View {
 private struct ModelInUseRow: View {
     let model: ModelSpec?
     let status: ModelStatus
-    let usesAPI: Bool
+    let usesServer: Bool
 
     var body: some View {
         LabeledContent {
@@ -262,14 +294,14 @@ private struct ModelInUseRow: View {
     }
 
     private var title: String {
-        guard usesAPI else { return model?.displayName ?? "No model in use" }
+        guard usesServer else { return model?.displayName ?? "No model in use" }
         if case .ready(let name) = status { return name }
-        return "API"
+        return "Server"
     }
 
     private var detail: String {
-        if usesAPI, case .ready = status { return "Writing your suggestions through the API." }
-        if usesAPI, case .failed(let message) = status { return message }
+        if usesServer, case .ready = status { return "Writing your suggestions on the server." }
+        if usesServer, case .failed(let message) = status { return message }
         return switch status {
         case .notInstalled: "Download a model below to start getting suggestions."
         case .downloading: "Downloading the model\u{2026}"
@@ -282,12 +314,13 @@ private struct ModelInUseRow: View {
 }
 
 enum ModelSetting: SettingKey {
-    case modelInUse, models, found, ownModels, source, server, apiModel, apiKey
+    case modelInUse, source, models, found, ownModels, apiType, server, apiModel, apiKey
 
     var text: SettingText {
         switch self {
         case .modelInUse: SettingText("Model in use", keywords: ["status", "loading", "ready", "failed"])
-        case .source: SettingText("Suggestions come from", keywords: ["api", "openai", "anthropic", "claude", "ollama", "lm studio", "server", "cloud"])
+        case .source: SettingText("Suggestions come from", keywords: ["local", "server", "api", "openai", "anthropic", "claude", "ollama", "lm studio", "cloud"])
+        case .apiType: SettingText("API", keywords: ["format", "openai", "anthropic", "chat", "completions"])
         case .server: SettingText("Server address", keywords: ["url", "base url", "endpoint", "localhost"])
         case .apiModel: SettingText("Model name", keywords: ["api", "gpt", "claude"])
         case .apiKey: SettingText("API key", keywords: ["key", "token", "keychain", "secret"])

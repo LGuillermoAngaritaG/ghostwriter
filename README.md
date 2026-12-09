@@ -111,15 +111,15 @@ To use your own model, put a base `.gguf` file in `~/Library/Application Support
 
 ### Use an API or a server
 
-Instead of a model file on this Mac, suggestions and drafts can come from a model behind an API. In Settings > Model > Source, choose one of:
+Instead of a model file on this Mac, suggestions and drafts can come from a model behind an API. In Settings > Model, set "Suggestions come from" to Server, then choose the API:
 
-| Source | For | Server address |
+| API | For | Server address |
 |---|---|---|
 | OpenAI or a compatible server (chat) | OpenAI, OpenRouter, Groq, and servers on this Mac such as Ollama, LM Studio or llama.cpp | `https://api.openai.com/v1`, `http://localhost:11434/v1` (Ollama), `http://localhost:1234/v1` (LM Studio) |
 | A server that continues text (completions) | Base models on llama.cpp, vLLM and other servers with `/v1/completions` | `http://localhost:8080/v1` (llama.cpp) |
 | Anthropic | Claude models | `https://api.anthropic.com/v1` |
 
-Enter the model name and, if the server needs one, an API key, then click Apply. Nothing changes until you click Apply: source, address, model and key apply together. Test sends one short request and shows the answer. The Presets menu fills in the address for common servers.
+Enter the model name and, if the server needs one, an API key, then click Apply. The local model stays in use until you click Apply: API, address, model and key apply together. Switching back to Local model applies at once. Test sends one short request and shows the answer. The Presets menu fills in the address for common servers.
 
 - **Your text goes to that server.** Each request holds the text you type and the context Ghostwriter reads: window text, copied text and passages of your earlier writing, including writing recorded in any app before you excluded it. Choose a server you trust with them, or one on this Mac. Terminals can show secrets, so they get no suggestions from an API unless you turn suggestions on for that terminal in Settings > Apps.
 - **API keys stay in your login keychain**, one per server host, and are sent only to that host. They are never stored in the preferences file or written to the log. A server that is not on this Mac gets no request until it has a key. Plain HTTP is allowed only for a server on this Mac (`localhost`, `127.0.0.1`), and redirects are not followed, so a key cannot be sent anywhere else.

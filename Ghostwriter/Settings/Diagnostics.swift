@@ -37,9 +37,10 @@ enum Diagnostics {
 
     private static func onOff(_ value: Bool) -> String { value ? "on" : "off" }
 
-    /// The API and the server's host, never the key or the full address.
+    /// The local model, or the API and the server's host, never the key or the full address.
     private static func source(_ preferences: Preferences) -> String {
-        guard let api = preferences.remoteAPI else { return "this Mac" }
+        guard preferences.modelSource == .server else { return "local model" }
+        let api = preferences.remoteAPI
         let host = (try? RemoteEndpoint.validated(preferences.remoteBaseURL)).map(RemoteEndpoint.hostKey(of:)) ?? "invalid address"
         return "\(api.rawValue) at \(host)"
     }

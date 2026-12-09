@@ -177,7 +177,7 @@ final class ModelLibrary {
     }
 
     private func updateStatus() {
-        guard activeModel == nil, preferences.remoteAPI == nil else { return }
+        guard activeModel == nil, preferences.modelSource == .local else { return }
         if let progress = downloadProgress.values.max() {
             appState.modelStatus = .downloading(progress: progress)
         } else {

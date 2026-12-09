@@ -22,6 +22,21 @@ enum EscapeBehavior: String, CaseIterable, Identifiable {
     }
 }
 
+/// Where suggestions and drafts come from: a model file on this Mac, as Ghostwriter always worked, or a model on a
+/// server behind an API (OpenAI, Anthropic, or Ollama, LM Studio and llama.cpp on this Mac).
+enum ModelSource: String, CaseIterable, Identifiable {
+    case local, server
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .local: "Local model"
+        case .server: "Server"
+        }
+    }
+}
+
 enum AppScope: String, CaseIterable, Identifiable {
     case allApps, chosenApps
 
@@ -76,9 +91,14 @@ final class Preferences {
         set { setValue(newValue, \.midLineEnabled) }
     }
 
-    /// Nil writes suggestions with the model on this Mac. The API key is in the keychain (`KeychainAPIKeyStore`).
-    var remoteAPI: RemoteAPI? {
-        get { value(\.remoteAPI, default: nil) }
+    var modelSource: ModelSource {
+        get { value(\.modelSource, default: .local) }
+        set { setValue(newValue, \.modelSource) }
+    }
+
+    /// The server's API, used when `modelSource` is `.server`. The API key is in the keychain (`KeychainAPIKeyStore`).
+    var remoteAPI: RemoteAPI {
+        get { value(\.remoteAPI, default: .openAIChat) }
         set { setValue(newValue, \.remoteAPI) }
     }
 
@@ -444,6 +464,7 @@ extension SettingsPane: PreferenceValue {}
 extension OnboardingStep: PreferenceValue {}
 extension TapKey: PreferenceValue {}
 extension RemoteAPI: PreferenceValue {}
+extension ModelSource: PreferenceValue {}
 
 extension Set: PreferenceValue where Element: RawRepresentable, Element.RawValue == String {
     init?(storedValue: Any) {

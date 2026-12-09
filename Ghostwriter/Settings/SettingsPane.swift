@@ -47,7 +47,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .suggestions: "When suggestions appear, how long they run, and how you accept them."
         case .typos: "Fixes for misspelled words, and proofreading in any app."
         case .shortcuts: "Keys that accept a suggestion, and shortcuts that work in any app."
-        case .model: "The model that writes your suggestions, on this Mac or through an API."
+        case .model: "The model that writes your suggestions: on this Mac, or on a server."
         case .context: "What Ghostwriter may read so a suggestion fits what you\u{2019}re writing."
         case .personalization: "Your words, your name, and how you like to write."
         case .apps: "Change how Ghostwriter behaves in one app."

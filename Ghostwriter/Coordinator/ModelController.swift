@@ -13,7 +13,7 @@ final class ModelController {
     var onReady: (() -> Void)?
 
     /// Typo checks and proofreading score text with the model on this Mac, which an API cannot do.
-    var isRemote: Bool { preferences.remoteAPI != nil }
+    var isRemote: Bool { preferences.modelSource == .server }
 
     private let services: AppServices
     private let appState: AppState
@@ -45,6 +45,7 @@ final class ModelController {
 
     private func followRemoteSettings() {
         withObservationTracking {
+            _ = preferences.modelSource
             _ = preferences.remoteAPI
             _ = preferences.remoteBaseURL
             _ = preferences.remoteModel
@@ -98,9 +99,9 @@ final class ModelController {
     }
 
     func reconcile() {
-        if let api = preferences.remoteAPI {
+        if isRemote {
             usesRemote = true
-            useRemote(api)
+            useRemote(preferences.remoteAPI)
             return
         }
         if usesRemote {
