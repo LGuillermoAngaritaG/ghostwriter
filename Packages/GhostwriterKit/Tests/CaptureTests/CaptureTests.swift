@@ -408,3 +408,23 @@ import Testing
         }
     }
 }
+
+@Suite struct ServerTerminalRuleTests {
+    @Test func aTerminalNeedsSuggestionsTurnedOnByTheUser() {
+        let terminalApp = "com.apple.Terminal"
+        #expect(!BuiltInAppRules.serverMayRead(.terminal, in: terminalApp, saved: nil))
+        #expect(!BuiltInAppRules.serverMayRead(.terminal, in: terminalApp, saved: AppRule(bundleID: terminalApp, completionsEnabled: false)))
+        #expect(!BuiltInAppRules.serverMayRead(.terminal, in: terminalApp, saved: AppRule(bundleID: terminalApp, midLineEnabled: true)))
+        #expect(BuiltInAppRules.serverMayRead(.terminal, in: terminalApp, saved: AppRule(bundleID: terminalApp, completionsEnabled: true)))
+    }
+
+    @Test func aTerminalInsideAnotherAppCountsToo() {
+        #expect(!BuiltInAppRules.serverMayRead(.terminal, in: AppCatalog.orca, saved: nil))
+        #expect(BuiltInAppRules.serverMayRead(.code, in: AppCatalog.orca, saved: nil))
+        #expect(!BuiltInAppRules.serverMayRead(.unknown, in: "com.googlecode.iterm2", saved: nil))
+    }
+
+    @Test func otherFieldsFollowTheUsualRules() {
+        #expect(BuiltInAppRules.serverMayRead(.email, in: "com.apple.mail", saved: nil))
+    }
+}

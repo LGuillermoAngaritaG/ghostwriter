@@ -14,6 +14,7 @@ struct PrivacyPane: View {
     @State private var isConfirmingErase = false
     @State private var isConfirmingReset = false
     @State private var errorMessage: String?
+    @State private var resetError: String?
 
     var body: some View {
         SettingsPaneView(pane: .privacy) {
@@ -42,12 +43,20 @@ struct PrivacyPane: View {
                     Button("Show in Finder", action: services.models.revealModelsFolder)
                 }
             } footer: {
-                Text("Ghostwriter connects to the internet only to download models and check for updates.")
+                if preferences.modelSource == .server {
+                    Text("Ghostwriter connects to the internet to download models, to check for updates, and to send what you type and its context to the API server chosen in Model.")
+                } else {
+                    Text("Ghostwriter connects to the internet only to download models and check for updates.")
+                }
             }
 
             Section {
                 SettingRow(PrivacySetting.reset) {
                     Button("Reset\u{2026}", role: .destructive) { isConfirmingReset = true }
+                }
+                if let resetError {
+                    Label(resetError, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
                 }
             }
         }
@@ -58,9 +67,9 @@ struct PrivacyPane: View {
             Text("This deletes \(count ?? 0) recorded texts from this Mac. Suggestions stop adapting to your style until you write more. This can\u{2019}t be undone.")
         }
         .confirmationDialog("Reset all settings?", isPresented: $isConfirmingReset) {
-            Button("Reset", role: .destructive, action: preferences.resetAll)
+            Button("Reset", role: .destructive, action: reset)
         } message: {
-            Text("Every setting and shortcut returns to its default.")
+            Text("Every setting and shortcut returns to its default, and the API keys saved for servers are deleted.")
         }
     }
 
@@ -95,6 +104,17 @@ struct PrivacyPane: View {
         load()
     }
 
+    private func reset() {
+        preferences.resetAll()
+        do {
+            try services.server.deleteAllKeys()
+            resetError = nil
+        } catch {
+            Self.log.error("Deleting the API keys failed: \(error.localizedDescription, privacy: .public)")
+            resetError = "Settings were reset, but the API keys couldn\u{2019}t be deleted: \(error.localizedDescription)"
+        }
+    }
+
     private func reveal(_ url: URL) {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -113,7 +133,7 @@ enum PrivacySetting: SettingKey {
         case .recordedWriting: SettingText("Recorded writing", keywords: ["erase", "delete", "history", "texts"])
         case .dataFolder: SettingText("Writing, snippets and statistics", subtitle: "One database file on this Mac.", keywords: ["database", "folder", "finder", "files"])
         case .modelFiles: SettingText("Model files", keywords: ["folder", "finder", "gguf"])
-        case .reset: SettingText("Reset all settings", subtitle: "Restores every setting and shortcut. Your writing, snippets, app rules, words not flagged and models stay.", keywords: ["defaults", "restore"])
+        case .reset: SettingText("Reset all settings", subtitle: "Restores every setting and shortcut, and deletes saved API keys. Your writing, snippets, app rules, words not flagged and models stay.", keywords: ["defaults", "restore"])
         }
     }
 }

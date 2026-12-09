@@ -4,58 +4,52 @@ import SwiftUI
 struct ModelPane: View {
     @Environment(ModelLibrary.self) private var library
     @Environment(AppState.self) private var appState
+    @Environment(Preferences.self) private var preferences
+    @Environment(\.settingsMatches) private var matches
     @State private var pendingDeletion: ModelSpec?
     @State private var isConfirmingDeletion = false
     @State private var deletionError: String?
     @State private var isShowingDeletionError = false
     @State private var useError: String?
     @State private var isShowingUseError = false
+    /// The source shown below the switch. Local model applies at once; Server waits for Apply in its section, so no
+    /// text goes to a server before its settings are complete.
+    @State private var source: ModelSource = .local
+    /// Whether a search may show the source its matches are in. Off once the user picks a source during that search.
+    @State private var followsSearch = true
 
     var body: some View {
         SettingsPaneView(pane: .model) {
             Section {
-                ModelInUseRow(model: library.activeModel, status: appState.modelStatus)
-            }
-
-            Section {
-                if library.models.isEmpty {
-                    Text("No models are available yet.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(library.models) { spec in
-                    ModelRow(spec: spec) {
-                        pendingDeletion = spec
-                        isConfirmingDeletion = true
+                ModelInUseRow(model: library.activeModel, status: appState.modelStatus, usesServer: preferences.modelSource == .server)
+                SettingRow(ModelSetting.source) {
+                    Picker(ModelSetting.source.text.title, selection: sourceChoice) {
+                        ForEach(ModelSource.allCases) { Text($0.title).tag($0) }
                     }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
-            } header: {
-                Text("Models")
-                    .settingsSearchTarget(ModelSetting.models)
             } footer: {
-                HardwareSummary(hardware: library.hardware)
-            }
-
-            if !library.foundModels.isEmpty {
-                Section {
-                    ForEach(library.foundModels) { found in
-                        FoundModelRow(found: found) { use(found) }
-                    }
-                } header: {
-                    Text("Found on this Mac")
-                        .settingsSearchTarget(ModelSetting.found)
+                if shownSource == .server, preferences.modelSource == .local {
+                    Text("The local model stays in use until you click Apply below.")
                 }
             }
 
-            Section {
-                SettingRow(ModelSetting.ownModels) {
-                    HStack {
-                        Button("Show Folder", action: library.revealModelsFolder)
-                        Button("Refresh", action: library.refresh)
-                    }
-                }
+            if shownSource == .local {
+                localModelSections
+            } else {
+                ServerSection()
             }
         }
-        .onAppear(perform: library.refresh)
+        .onAppear {
+            source = preferences.modelSource
+            library.refresh()
+        }
+        .onChange(of: preferences.modelSource) { source = preferences.modelSource }
+        .onChange(of: matches) {
+            followsSearch = true
+            source = shownSource
+        }
         .confirmationDialog(
             "Delete \(pendingDeletion?.displayName ?? "this model")?",
             isPresented: $isConfirmingDeletion,
@@ -74,6 +68,65 @@ struct ModelPane: View {
             Button("OK") {}
         } message: {
             Text(useError ?? "")
+        }
+    }
+
+    /// A search shows the source of its first match in the same pass, so the page can scroll to that row. It never
+    /// changes the source in use.
+    private var shownSource: ModelSource {
+        guard followsSearch, let found = matches.lazy.compactMap(ModelSetting.sourceOfRow(titled:)).first else { return source }
+        return found
+    }
+
+    /// Choosing the local model applies at once: it sends nothing anywhere.
+    private var sourceChoice: Binding<ModelSource> {
+        Binding {
+            shownSource
+        } set: { choice in
+            followsSearch = false
+            source = choice
+            if choice == .local { preferences.modelSource = .local }
+        }
+    }
+
+    /// The current Ghostwriter setup: a model file on this Mac.
+    @ViewBuilder private var localModelSections: some View {
+        Section {
+            if library.models.isEmpty {
+                Text("No models are available yet.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(library.models) { spec in
+                ModelRow(spec: spec) {
+                    pendingDeletion = spec
+                    isConfirmingDeletion = true
+                }
+            }
+        } header: {
+            Text("Models")
+                .settingsSearchTarget(ModelSetting.models)
+        } footer: {
+            HardwareSummary(hardware: library.hardware)
+        }
+
+        if !library.foundModels.isEmpty {
+            Section {
+                ForEach(library.foundModels) { found in
+                    FoundModelRow(found: found) { use(found) }
+                }
+            } header: {
+                Text("Found on this Mac")
+                    .settingsSearchTarget(ModelSetting.found)
+            }
+        }
+
+        Section {
+            SettingRow(ModelSetting.ownModels) {
+                HStack {
+                    Button("Show Folder", action: library.revealModelsFolder)
+                    Button("Refresh", action: library.refresh)
+                }
+            }
         }
     }
 
@@ -227,6 +280,7 @@ private struct HardwareSummary: View {
 private struct ModelInUseRow: View {
     let model: ModelSpec?
     let status: ModelStatus
+    let usesServer: Bool
 
     var body: some View {
         LabeledContent {
@@ -248,14 +302,23 @@ private struct ModelInUseRow: View {
                 EmptyView()
             }
         } label: {
-            Text(model?.displayName ?? "No model in use")
+            Text(title)
             Text(detail)
         }
         .settingsSearchTarget(ModelSetting.modelInUse)
     }
 
+    private var title: String {
+        guard usesServer else { return model?.displayName ?? "No model in use" }
+        if case .ready(let name) = status { return name }
+        return "Server"
+    }
+
     private var detail: String {
-        switch status {
+        if usesServer, case .ready = status { return "Writing your suggestions on the server." }
+        if usesServer, case .failed(let message) = status { return message }
+        if usesServer, case .unloadedWhileOff = status { return "Paused while suggestions are off everywhere." }
+        return switch status {
         case .notInstalled: "Download a model below to start getting suggestions."
         case .downloading: "Downloading the model\u{2026}"
         case .loading: "Loading the model\u{2026}"
@@ -267,11 +330,25 @@ private struct ModelInUseRow: View {
 }
 
 enum ModelSetting: SettingKey {
-    case modelInUse, models, found, ownModels
+    case modelInUse, source, models, found, ownModels, apiType, server, apiModel, apiKey
+
+    /// The source whose section holds the row, or nil for a row shown with both.
+    static func sourceOfRow(titled title: String) -> ModelSource? {
+        switch allCases.first(where: { $0.text.title == title }) {
+        case .models, .found, .ownModels: .local
+        case .apiType, .server, .apiModel, .apiKey: .server
+        case .modelInUse, .source, nil: nil
+        }
+    }
 
     var text: SettingText {
         switch self {
         case .modelInUse: SettingText("Model in use", keywords: ["status", "loading", "ready", "failed"])
+        case .source: SettingText("Suggestions come from", keywords: ["local", "server", "api", "openai", "anthropic", "claude", "ollama", "lm studio", "cloud"])
+        case .apiType: SettingText("API", keywords: ["format", "openai", "anthropic", "chat", "completions"])
+        case .server: SettingText("Server address", keywords: ["url", "base url", "endpoint", "localhost"])
+        case .apiModel: SettingText("Model name", keywords: ["api", "gpt", "claude"])
+        case .apiKey: SettingText("API key", keywords: ["key", "token", "keychain", "secret"])
         case .models: SettingText("Models", keywords: ["download", "gemma", "gguf", "delete"])
         case .found: SettingText("Found on this Mac", keywords: ["lm studio", "ollama", "hugging face", "llama.cpp", "gguf"])
         case .ownModels: SettingText("Your own models", subtitle: "Drop a base (pretrained, not instruct or chat) .gguf file into the Models folder, then refresh. Ghostwriter continues text, so base models work best.", keywords: ["gguf", "custom", "folder"])

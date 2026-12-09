@@ -57,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         coordinator?.stop()
         services.engine.cancel()
+        services.server.engine?.cancel()
         Task { [engine = services.engine, downloader = services.downloader] in
             await downloader.suspendAll()
             await engine.unload()

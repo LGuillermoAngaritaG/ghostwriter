@@ -1,6 +1,7 @@
 import Actions
 import AppKit
 import GWCore
+import Inference
 import Input
 import KeyboardShortcuts
 import Observation
@@ -17,6 +18,21 @@ enum EscapeBehavior: String, CaseIterable, Identifiable {
         case .pauseBriefly: "Hide it and pause for a few seconds"
         case .offUntilAppSwitch: "Hide it and pause until I switch apps"
         case .passToApp: "Leave Escape to the app"
+        }
+    }
+}
+
+/// Where suggestions and drafts come from: a model file on this Mac, as Ghostwriter always worked, or a model on a
+/// server behind an API (OpenAI, Anthropic, or Ollama, LM Studio and llama.cpp on this Mac).
+enum ModelSource: String, CaseIterable, Identifiable {
+    case local, server
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .local: "Local model"
+        case .server: "Server"
         }
     }
 }
@@ -73,6 +89,27 @@ final class Preferences {
     var midLineEnabled: Bool {
         get { value(\.midLineEnabled, default: true) }
         set { setValue(newValue, \.midLineEnabled) }
+    }
+
+    var modelSource: ModelSource {
+        get { value(\.modelSource, default: .local) }
+        set { setValue(newValue, \.modelSource) }
+    }
+
+    /// The server's API, used when `modelSource` is `.server`. The API key is in the keychain (`KeychainAPIKeyStore`).
+    var remoteAPI: RemoteAPI {
+        get { value(\.remoteAPI, default: .openAIChat) }
+        set { setValue(newValue, \.remoteAPI) }
+    }
+
+    var remoteBaseURL: String {
+        get { value(\.remoteBaseURL, default: RemoteAPI.openAIChat.defaultBaseURL) }
+        set { setValue(newValue, \.remoteBaseURL) }
+    }
+
+    var remoteModel: String {
+        get { value(\.remoteModel, default: "") }
+        set { setValue(newValue, \.remoteModel) }
     }
 
     var emojiEnabled: Bool {
@@ -426,6 +463,8 @@ extension AppScope: PreferenceValue {}
 extension SettingsPane: PreferenceValue {}
 extension OnboardingStep: PreferenceValue {}
 extension TapKey: PreferenceValue {}
+extension RemoteAPI: PreferenceValue {}
+extension ModelSource: PreferenceValue {}
 
 extension Set: PreferenceValue where Element: RawRepresentable, Element.RawValue == String {
     init?(storedValue: Any) {

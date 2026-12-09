@@ -19,6 +19,7 @@ final class AppServices {
     let appRules: AppRuleLibrary
     let snippets: SnippetLibrary
     let cotypist: CotypistImporter
+    let server: ServerSettings
     let updaterController: SPUStandardUpdaterController
     private let updateReminder: UpdateReminder
 
@@ -31,6 +32,7 @@ final class AppServices {
         appRules = AppRuleLibrary(store: memory, preferences: preferences)
         snippets = SnippetLibrary(store: memory)
         cotypist = CotypistImporter(preferences: preferences, memory: memory, appRules: appRules)
+        server = ServerSettings(preferences: preferences, appState: appState)
         updateReminder = UpdateReminder(appState: appState)
         updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: updateReminder)
         if !WritingAssistant.isAvailable {
