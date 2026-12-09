@@ -1,6 +1,7 @@
 import Actions
 import AppKit
 import GWCore
+import Inference
 import Input
 import KeyboardShortcuts
 import Observation
@@ -73,6 +74,22 @@ final class Preferences {
     var midLineEnabled: Bool {
         get { value(\.midLineEnabled, default: true) }
         set { setValue(newValue, \.midLineEnabled) }
+    }
+
+    /// Nil writes suggestions with the model on this Mac. The API key is in the keychain (`KeychainAPIKeyStore`).
+    var remoteAPI: RemoteAPI? {
+        get { value(\.remoteAPI, default: nil) }
+        set { setValue(newValue, \.remoteAPI) }
+    }
+
+    var remoteBaseURL: String {
+        get { value(\.remoteBaseURL, default: RemoteAPI.openAIChat.defaultBaseURL) }
+        set { setValue(newValue, \.remoteBaseURL) }
+    }
+
+    var remoteModel: String {
+        get { value(\.remoteModel, default: "") }
+        set { setValue(newValue, \.remoteModel) }
     }
 
     var emojiEnabled: Bool {
@@ -426,6 +443,7 @@ extension AppScope: PreferenceValue {}
 extension SettingsPane: PreferenceValue {}
 extension OnboardingStep: PreferenceValue {}
 extension TapKey: PreferenceValue {}
+extension RemoteAPI: PreferenceValue {}
 
 extension Set: PreferenceValue where Element: RawRepresentable, Element.RawValue == String {
     init?(storedValue: Any) {

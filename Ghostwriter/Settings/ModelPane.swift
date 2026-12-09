@@ -4,6 +4,7 @@ import SwiftUI
 struct ModelPane: View {
     @Environment(ModelLibrary.self) private var library
     @Environment(AppState.self) private var appState
+    @Environment(Preferences.self) private var preferences
     @State private var pendingDeletion: ModelSpec?
     @State private var isConfirmingDeletion = false
     @State private var deletionError: String?
@@ -14,8 +15,10 @@ struct ModelPane: View {
     var body: some View {
         SettingsPaneView(pane: .model) {
             Section {
-                ModelInUseRow(model: library.activeModel, status: appState.modelStatus)
+                ModelInUseRow(model: library.activeModel, status: appState.modelStatus, usesAPI: preferences.remoteAPI != nil)
             }
+
+            APISection()
 
             Section {
                 if library.models.isEmpty {
@@ -227,6 +230,7 @@ private struct HardwareSummary: View {
 private struct ModelInUseRow: View {
     let model: ModelSpec?
     let status: ModelStatus
+    let usesAPI: Bool
 
     var body: some View {
         LabeledContent {
@@ -248,14 +252,22 @@ private struct ModelInUseRow: View {
                 EmptyView()
             }
         } label: {
-            Text(model?.displayName ?? "No model in use")
+            Text(title)
             Text(detail)
         }
         .settingsSearchTarget(ModelSetting.modelInUse)
     }
 
+    private var title: String {
+        guard usesAPI else { return model?.displayName ?? "No model in use" }
+        if case .ready(let name) = status { return name }
+        return "API"
+    }
+
     private var detail: String {
-        switch status {
+        if usesAPI, case .ready = status { return "Writing your suggestions through the API." }
+        if usesAPI, case .failed(let message) = status { return message }
+        return switch status {
         case .notInstalled: "Download a model below to start getting suggestions."
         case .downloading: "Downloading the model\u{2026}"
         case .loading: "Loading the model\u{2026}"
@@ -267,11 +279,15 @@ private struct ModelInUseRow: View {
 }
 
 enum ModelSetting: SettingKey {
-    case modelInUse, models, found, ownModels
+    case modelInUse, source, server, apiModel, apiKey, models, found, ownModels
 
     var text: SettingText {
         switch self {
         case .modelInUse: SettingText("Model in use", keywords: ["status", "loading", "ready", "failed"])
+        case .source: SettingText("Suggestions come from", keywords: ["api", "openai", "anthropic", "claude", "ollama", "lm studio", "server", "cloud"])
+        case .server: SettingText("Server address", keywords: ["url", "base url", "endpoint", "localhost"])
+        case .apiModel: SettingText("Model name", keywords: ["api", "gpt", "claude"])
+        case .apiKey: SettingText("API key", keywords: ["key", "token", "keychain", "secret"])
         case .models: SettingText("Models", keywords: ["download", "gemma", "gguf", "delete"])
         case .found: SettingText("Found on this Mac", keywords: ["lm studio", "ollama", "hugging face", "llama.cpp", "gguf"])
         case .ownModels: SettingText("Your own models", subtitle: "Drop a base (pretrained, not instruct or chat) .gguf file into the Models folder, then refresh. Ghostwriter continues text, so base models work best.", keywords: ["gguf", "custom", "folder"])

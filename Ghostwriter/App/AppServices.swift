@@ -13,6 +13,8 @@ final class AppServices {
 
     let memory: MemoryStore?
     let engine = CompletionEngine()
+    let remote = RemoteEngine()
+    let apiKeys: any APIKeyStore = KeychainAPIKeyStore()
     let downloader: ModelDownloader
     let assistant = WritingAssistant()
     let models: ModelLibrary

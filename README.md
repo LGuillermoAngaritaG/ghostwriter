@@ -34,10 +34,10 @@ Press Tab. That's the interface. Tab takes the next word, and the key above Tab 
 
 ## Privacy
 
-Your words never leave this Mac.
+Your words never leave this Mac, unless you choose an API in Settings > Model (see [Use an API or a server](#use-an-api-or-a-server)).
 
 - Ghostwriter has no cloud service, no account, no analytics and no telemetry.
-- It connects to the internet for two things only: model downloads from Hugging Face and update checks.
+- It connects to the internet for two things only: model downloads from Hugging Face and update checks. When you choose an API, it also sends each suggestion request to that server.
 - It never reads or records text from secure fields, payment card and one-time code fields, password managers or apps you exclude. It never records what you type in a terminal.
 - While suggestions are off everywhere, it records nothing, unloads its model and reads text only for a shortcut you press.
 - Recorded writing, snippets and statistics are in one database file on your Mac, encrypted with AES-256 ([SQLCipher](https://www.zetetic.net/sqlcipher/)). The key is a random one in your login keychain, made on first launch. Settings > Privacy & Data shows the file, and you can erase it there.
@@ -108,6 +108,24 @@ If the same file is already on your Mac from the Hugging Face cache, llama.cpp, 
 To use your own model, put a base `.gguf` file in `~/Library/Application Support/com.mshl.ghostwriter/Models/` and click Refresh in Settings > Model. Base models you already have in the Hugging Face cache, llama.cpp, LM Studio or Ollama are listed under Found on this Mac in setup and in Settings > Model; Use links one in without copying it. Each model has its own license; Gemma models are provided under the [Gemma Terms of Use](https://ai.google.dev/gemma/terms).
 
 [docs/MODELS.md](docs/MODELS.md) explains why base models, and how these were selected and measured.
+
+### Use an API or a server
+
+Instead of a model file on this Mac, suggestions and drafts can come from a model behind an API. In Settings > Model > Source, choose one of:
+
+| Source | For | Server address |
+|---|---|---|
+| OpenAI or a compatible server (chat) | OpenAI, OpenRouter, Groq, and servers on this Mac such as Ollama, LM Studio or llama.cpp | `https://api.openai.com/v1`, `http://localhost:11434/v1` (Ollama), `http://localhost:1234/v1` (LM Studio) |
+| A server that continues text (completions) | Base models on llama.cpp, vLLM and other servers with `/v1/completions` | `http://localhost:8080/v1` (llama.cpp) |
+| Anthropic | Claude models | `https://api.anthropic.com/v1` |
+
+Enter the model name and, if the server needs one, an API key, then click Apply. Test sends one short request and shows the answer. The Presets menu fills in the address for common servers.
+
+- **Your text goes to that server.** Each request holds the text you type and the context Ghostwriter reads: window text, copied text and passages of your earlier writing. Choose a server you trust with them, or one on this Mac. Terminals can show secrets, so they get no suggestions from an API unless you turn suggestions on for that terminal in Settings > Apps.
+- **API keys stay in your login keychain**, one per server host, and are sent only to that host. They are never stored in the preferences file or written to the log. A server that is not on this Mac gets no request until it has a key. Plain HTTP is allowed only for a server on this Mac (`localhost`, `127.0.0.1`), and redirects are not followed, so a key cannot be sent anywhere else.
+- **Speed.** A request takes about 0.1 to 0.7 s on a small model in llama.cpp on this Mac, and about 0.7 to 2.5 s with OpenAI and Anthropic. Ghostwriter waits for a short pause in your typing before it asks, and it does not ask again while you type through a suggestion. A small, fast model works best; reasoning models are slower.
+- **Typo fixes and proofreading** score text with the model on this Mac, which an API cannot do. With an API, typo fixes come from the macOS spell checker alone (offered, never made automatically, so names and jargon are flagged more often), and proofreading uses Apple Intelligence where it is available.
+- To test a server from the command line: `GW_LIVE_API=openAIChat GW_LIVE_BASE_URL=http://localhost:11434/v1 GW_LIVE_MODEL=llama3.2 swift test --package-path Packages/GhostwriterKit --filter RemoteLive` (add `GW_LIVE_KEY` for a server that needs a key).
 
 ## FAQ
 

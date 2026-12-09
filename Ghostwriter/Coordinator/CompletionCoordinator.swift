@@ -409,7 +409,8 @@ final class CompletionCoordinator {
                 deferred = nil
                 show(next, in: snapshot)
                 // The engine follows the typed text through its beams, so the phrase can grow as the user types into it.
-                if next.kind == .completion, isTyping, !power.prefersEconomy {
+                // An API would answer each keystroke with a new paid request, so the shown phrase just advances.
+                if next.kind == .completion, isTyping, !power.prefersEconomy, !models.isRemote {
                     refreshExamplesIfNeeded(for: snapshot)
                     requestCompletion(for: snapshot)
                 }
@@ -723,7 +724,7 @@ final class CompletionCoordinator {
         guard let inFlight else { return }
         inFlight.task.cancel()
         self.inFlight = nil
-        services.engine.cancel()
+        models.generator.cancel()
     }
 
     private func detachSuggestions() {
@@ -764,9 +765,9 @@ final class CompletionCoordinator {
             }
         }
         do {
-            let candidates = try await services.engine.complete(request, onPartial: onPartial)
+            let candidates = try await models.generator.complete(request, onPartial: onPartial)
             let done = ContinuousClock.now
-            let stats = await services.engine.lastStats
+            let stats = models.isRemote ? GenerationStats() : await services.engine.lastStats
             Self.log.info("Timing ms: context \(Self.ms(contextReady - started), privacy: .public), prompt \(Self.ms(promptReady - contextReady), privacy: .public), engine \(Self.ms(done - promptReady), privacy: .public) (prefill \(Int(stats.prefillMilliseconds), privacy: .public), search \(Int(stats.searchMilliseconds), privacy: .public), rerank \(Int(stats.rerankMilliseconds), privacy: .public)), tokens \(stats.reusedTokens, privacy: .public)/\(stats.promptTokens, privacy: .public) reused, \(candidates.count, privacy: .public) candidates")
             guard !Task.isCancelled else { return }
             present(candidates.map(\.text), from: snapshot, kind: mode == .draft ? .draft : .completion)
@@ -781,7 +782,7 @@ final class CompletionCoordinator {
         for request: CompletionRequest, from snapshot: FieldSnapshot, keystroke: ContinuousClock.Instant?, preparation: Duration,
         forced: Bool
     ) async {
-        let subscription = services.engine.suggestions(for: request)
+        let subscription = models.generator.suggestions(for: request)
         var logged = false
         for await update in subscription.updates {
             guard !Task.isCancelled else { return }
@@ -842,6 +843,11 @@ final class CompletionCoordinator {
         guard !appState.isPaused(bundleID: snapshot.app.bundleID) else { return false }
         let rule = rule(for: snapshot)
         guard rule.completionsEnabled != false, isOnEverywhere else { return false }
+        // A terminal can show secrets, so its text goes to an API only from an app the user turned on by hand.
+        if models.isRemote, snapshot.kind == .terminal || BuiltInAppRules.isTerminal(snapshot.app.bundleID),
+           services.appRules.rule(for: snapshot.app.bundleID)?.completionsEnabled != true {
+            return false
+        }
         if forced { return true }
         if isBrieflyPaused { return false }
         if InputSource.current == .inputMethod, !isCommitted(snapshot) { return false }
@@ -926,7 +932,7 @@ final class CompletionCoordinator {
     /// skipped. Callers keep the current context, whose prompt the engine serves meanwhile, until this returns,
     /// so no keystroke waits for the new context's decode (about a second for a screenful of text).
     private func stage(_ next: SessionContext) async {
-        guard let current = field, let builder = models.builder, mayComplete(current, forced: true),
+        guard !models.isRemote, let current = field, let builder = models.builder, mayComplete(current, forced: true),
               preferences.completionsEnabled, !isBrieflyPaused,
               !(power.isOnBattery && preferences.batteryOnDemandOnly) else { return }
         let prompt = await buildPrompt(for: current, context: next, mode: .inline, builder: builder)
@@ -1394,7 +1400,7 @@ final class CompletionCoordinator {
     private func typoScorer(
         for snapshot: FieldSnapshot, before textBefore: String, after suffix: String
     ) async -> (@Sendable (String) async throws -> Double)? {
-        guard case .ready = appState.modelStatus, let builder = models.builder else { return nil }
+        guard case .ready = appState.modelStatus, !models.isRemote, let builder = models.builder else { return nil }
         var before = snapshot
         before.textBefore = textBefore
         before.textAfter = ""
@@ -1600,7 +1606,7 @@ final class CompletionCoordinator {
     /// Whether a proofread in this field would get its fixes from Apple's model. An empty field goes by the user's
     /// preferred languages.
     private func proofreadUsesAppleModel(in snapshot: FieldSnapshot) -> Bool {
-        let ready = if case .ready = appState.modelStatus { true } else { false }
+        let ready = if case .ready = appState.modelStatus, !models.isRemote { true } else { false }
         let languages = LanguageDetector.language(ofTextBefore: snapshot.textBefore + snapshot.textAfter).map { [$0] } ?? Locale.preferredLanguages
         return languages.contains { FixProposer(language: $0, suggestionModelReady: ready, appleModelAvailable: true) == .apple }
     }
@@ -1974,7 +1980,7 @@ final class CompletionCoordinator {
 
     /// Scores raw text, without the suggestion prompt's header: edits are judged on the words alone.
     private func correctionScorer() async -> EditVerifier.Score? {
-        guard case .ready = appState.modelStatus else { return nil }
+        guard case .ready = appState.modelStatus, !models.isRemote else { return nil }
         let engine = services.engine
         return { before, continuation in
             let scored = try await engine.score(prompt: before, continuation: continuation)

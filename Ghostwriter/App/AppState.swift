@@ -93,6 +93,8 @@ final class AppState {
     var unreadableTerminals: Set<String> = []
 
     var modelStatus: ModelStatus = .notInstalled
+    /// Bumped when an API key is saved or removed, or a test of the API works again, so the API in use picks it up.
+    var remoteRevision = 0
     var accessibilityGranted = false
     var screenRecordingGranted = false
     var screenRecordingAllowedInSettings = false {

@@ -1,0 +1,385 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import Inference
+
+@Suite struct RemoteEndpointTests {
+    @Test(arguments: [
+        "https://api.openai.com/v1",
+        "https://api.anthropic.com/v1",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:1234/v1",
+        "http://[::1]:8080/v1",
+        "  https://openrouter.ai/api/v1  ",
+    ])
+    func acceptsHTTPSAndServersOnThisMac(address: String) throws {
+        _ = try RemoteEndpoint(api: .openAIChat, baseURL: address, model: "m", apiKey: "")
+    }
+
+    @Test func refusesPlainHTTPToAnotherHost() {
+        #expect(throws: RemoteError.insecureURL) {
+            try RemoteEndpoint(api: .openAIChat, baseURL: "http://192.168.1.20:11434/v1", model: "m", apiKey: "k")
+        }
+        #expect(throws: RemoteError.insecureURL) {
+            try RemoteEndpoint(api: .anthropic, baseURL: "http://api.anthropic.com/v1", model: "m", apiKey: "k")
+        }
+    }
+
+    @Test(arguments: ["http://127.0.0.1.example.com/v1", "http://127.evil.com/v1", "http://127.0.0.256/v1", "http://localhost.example.com/v1"])
+    func refusesPlainHTTPToNamesThatLookLocal(address: String) {
+        #expect(throws: RemoteError.insecureURL) {
+            try RemoteEndpoint(api: .openAIChat, baseURL: address, model: "m", apiKey: "k")
+        }
+    }
+
+    @Test(arguments: ["", "api.openai.com/v1", "ftp://example.com", "https://user:secret@example.com/v1", "https://example.com/v1?key=1"])
+    func refusesAddressesThatAreNotPlainServerURLs(address: String) {
+        #expect(throws: RemoteError.invalidURL) {
+            try RemoteEndpoint(api: .openAIChat, baseURL: address, model: "m", apiKey: "")
+        }
+    }
+
+    @Test func needsAModel() {
+        #expect(throws: RemoteError.missingModel) {
+            try RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "  ", apiKey: "k")
+        }
+    }
+
+    @Test func keysAreStoredPerHostAndPort() throws {
+        let local = try RemoteEndpoint(api: .openAIChat, baseURL: "http://localhost:11434/v1", model: "m", apiKey: "")
+        let remote = try RemoteEndpoint(api: .openAIChat, baseURL: "https://API.openai.com/v1", model: "m", apiKey: "")
+        #expect(local.host == "localhost:11434")
+        #expect(remote.host == "api.openai.com")
+        let ipv6 = try RemoteEndpoint(api: .openAIChat, baseURL: "http://[::1]:8080/v1", model: "m", apiKey: "")
+        #expect(ipv6.host == "[::1]:8080")
+    }
+
+    @Test func onlyServersOnThisMacMayGoWithoutAKey() throws {
+        #expect(try RemoteEndpoint(api: .openAIChat, baseURL: "http://localhost:11434/v1", model: "m", apiKey: "").isOnThisMac)
+        #expect(try RemoteEndpoint(api: .openAIChat, baseURL: "http://127.0.0.1:1234/v1", model: "m", apiKey: "").isOnThisMac)
+        #expect(try !RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "m", apiKey: "").isOnThisMac)
+    }
+
+    @Test func eachAPIHasItsPath() throws {
+        let base = "https://example.com/v1"
+        #expect(try RemoteEndpoint(api: .openAIChat, baseURL: base, model: "m", apiKey: "").url.absoluteString == "https://example.com/v1/chat/completions")
+        #expect(try RemoteEndpoint(api: .openAICompletions, baseURL: base, model: "m", apiKey: "").url.absoluteString == "https://example.com/v1/completions")
+        #expect(try RemoteEndpoint(api: .anthropic, baseURL: base, model: "m", apiKey: "").url.absoluteString == "https://example.com/v1/messages")
+    }
+}
+
+@Suite struct RemoteRequestTests {
+    let inline = CompletionRequest(prompt: "What I am writing:\n\nLet's plan the ", maxWords: 5, stopStrings: ["Text I recently copied:"])
+
+    private func json(_ request: URLRequest) throws -> [String: Any] {
+        let body = try #require(request.httpBody)
+        return try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    }
+
+    @Test func openAIChatSendsTheKeyAsABearerTokenAndNoSamplingFields() throws {
+        let endpoint = try RemoteEndpoint(api: .openAIChat, baseURL: "https://api.openai.com/v1", model: "gpt-test", apiKey: "sk-secret")
+        let request = try RemoteWire.urlRequest(for: inline, endpoint: endpoint)
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-secret")
+        #expect(request.value(forHTTPHeaderField: "x-api-key") == nil)
+        let body = try json(request)
+        #expect(body["model"] as? String == "gpt-test")
+        #expect(body["max_completion_tokens"] as? Int == 512)
+        #expect(body["temperature"] == nil && body["stop"] == nil && body["max_tokens"] == nil)
+        let messages = try #require(body["messages"] as? [[String: String]])
+        #expect(messages.map { $0["role"] } == ["system", "user"])
+        #expect(messages[1]["content"] == inline.prompt)
+    }
+
+    @Test func textCompletionsContinueThePromptWithoutItsTrailingSpace() throws {
+        let endpoint = try RemoteEndpoint(api: .openAICompletions, baseURL: "http://localhost:8080/v1", model: "base", apiKey: "")
+        let request = try RemoteWire.urlRequest(for: inline, endpoint: endpoint)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        let body = try json(request)
+        #expect(body["prompt"] as? String == "What I am writing:\n\nLet's plan the")
+        #expect(body["stop"] as? [String] == ["\n"])
+        #expect(body["max_tokens"] as? Int == 36)
+    }
+
+    @Test func anthropicSendsItsKeyHeaderVersionAndLowEffort() throws {
+        let endpoint = try RemoteEndpoint(api: .anthropic, baseURL: "https://api.anthropic.com/v1", model: "claude-opus-5-5", apiKey: "sk-ant-secret")
+        let request = try RemoteWire.urlRequest(for: inline, endpoint: endpoint)
+        #expect(request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-secret")
+        #expect(request.value(forHTTPHeaderField: "anthropic-version") == "2026-10-21")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        let body = try json(request)
+        #expect(body["model"] as? String == "claude-opus-5-5")
+        #expect(body["max_tokens"] as? Int == 512)
+        #expect((body["output_config"] as? [String: String])?["effort"] == "low")
+        #expect(body["temperature"] == nil)
+        #expect((body["system"] as? String)?.contains("autocomplete") == true)
+        let messages = try #require(body["messages"] as? [[String: String]])
+        #expect(messages == [["role": "user", "content": inline.prompt]])
+    }
+
+    @Test func chatMessagesEndBeforeThePartialWord() throws {
+        let request = CompletionRequest(prompt: "Could you send me the latest ", partialWord: "vers", maxWords: 4)
+        for api in [RemoteAPI.openAIChat, .anthropic] {
+            let endpoint = try RemoteEndpoint(api: api, baseURL: "https://example.com/v1", model: "m", apiKey: "k")
+            let body = try json(try RemoteWire.urlRequest(for: request, endpoint: endpoint))
+            let messages = try #require(body["messages"] as? [[String: String]])
+            #expect(messages.last?["content"] == "Could you send me the latest ")
+        }
+    }
+
+    @Test func instructionsNameThePartialWordAndTheTextAfterTheCaret() {
+        let request = CompletionRequest(prompt: "I ", partialWord: "wan", textAfter: "tomorrow", maxWords: 4)
+        let instructions = RemoteWire.instructions(for: request)
+        #expect(instructions.contains("already typed \"wan\""))
+        #expect(instructions.contains("at most 4 words"))
+        #expect(instructions.contains("Text follows the cursor"))
+    }
+}
+
+@Suite struct RemoteReplyTests {
+    @Test func readsEachAPIsReply() throws {
+        let chat = #"{"choices":[{"message":{"role":"assistant","content":"agenda for Monday"}}]}"#
+        let text = #"{"choices":[{"text":" agenda for Monday","index":0}]}"#
+        let messages = #"{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"agenda for Monday"}],"stop_reason":"end_turn"}"#
+        #expect(try RemoteWire.text(from: Data(chat.utf8), api: .openAIChat) == "agenda for Monday")
+        #expect(try RemoteWire.text(from: Data(text.utf8), api: .openAICompletions) == " agenda for Monday")
+        #expect(try RemoteWire.text(from: Data(messages.utf8), api: .anthropic) == "agenda for Monday")
+    }
+
+    @Test func aRefusalSuggestsNothing() throws {
+        let reply = #"{"content":[{"type":"text","text":"I can't"}],"stop_reason":"refusal"}"#
+        #expect(try RemoteWire.text(from: Data(reply.utf8), api: .anthropic) == "")
+    }
+
+    @Test func anUnreadableReplyIsAnError() {
+        #expect(throws: RemoteError.unreadableResponse) { try RemoteWire.text(from: Data("<html>".utf8), api: .openAIChat) }
+    }
+}
+
+@Suite struct RemoteSuggestionTests {
+    private func chat(_ reply: String, prompt: String, partial: String = "", after: String = "", words: Int = 8) -> String? {
+        let request = CompletionRequest(prompt: prompt, partialWord: partial, textAfter: after, maxWords: words)
+        return RemoteWire.suggestion(from: reply, for: request, api: .openAIChat)
+    }
+
+    @Test func dropsTheWordTheCaretIsIn() {
+        #expect(chat("want to check the numbers", prompt: "I ", partial: "wan") == "t to check the numbers")
+        #expect(chat("Wanted to say", prompt: "I ", partial: "wan") == "ted to say")
+    }
+
+    @Test func aReplyThatDoesNotFinishTheWordIsDropped() {
+        #expect(chat("to check the numbers", prompt: "I ", partial: "wan") == nil)
+    }
+
+    @Test func restoresTheSpaceAfterPunctuation() {
+        #expect(chat("thanks for the note.", prompt: "Hi Sam,") == " thanks for the note.")
+        #expect(chat("  agenda for Monday", prompt: "Let's plan the ") == "agenda for Monday")
+        #expect(chat("会議は明日です。", prompt: "はい、") == "会議は明日です。")
+    }
+
+    @Test func dropsAnEchoOfTheTextBeforeTheCaret() {
+        let prompt = "What I am writing:\n\nThanks for the update, I "
+        #expect(chat("Thanks for the update, I will send it today.", prompt: prompt, partial: "will") == " send it today.")
+        let sentence = "What I am writing:\n\nThanks for the slides. I will review them and "
+        #expect(chat("I will review them and send notes.", prompt: sentence) == "send notes.")
+        #expect(chat(" Hi Sam, I need help.", prompt: "What I am writing:\n\nHi Sam,") == " I need help.")
+        #expect(chat("Hi team,\n\nQuick update: we ship today.", prompt: "Hi team,\n\nQuick update: ") == "we ship today.")
+    }
+
+    @Test func aReplyThatOnlySharesOneWordIsNotAnEcho() {
+        #expect(chat("and then some", prompt: "bread and ") == "and then some")
+    }
+
+    @Test func endsAtTheFirstSentenceOrLineAndTheWordLimit() {
+        #expect(chat("agenda. Then we eat.", prompt: "plan the ") == "agenda.")
+        #expect(chat("agenda\nfor Monday", prompt: "plan the ") == "agenda")
+        #expect(chat("one two three four five six", prompt: "count ", words: 3) == "one two three")
+        #expect(chat("e.g. lunch at noon", prompt: "something, ") == "e.g. lunch at noon")
+    }
+
+    @Test func fitsTheTextAfterTheCaret() {
+        #expect(chat("quick", prompt: "the ", after: "fox jumps") == "quick ")
+        #expect(chat("to me before Friday.", prompt: "send the report ", after: "before Friday.") == nil)
+        #expect(chat("by tomorrow, if possible.", prompt: "send the report ", after: "before Friday.") == nil)
+    }
+
+    @Test func nothingWithoutAWord() {
+        #expect(chat("...", prompt: "plan the ") == nil)
+        #expect(chat("", prompt: "plan the ") == nil)
+    }
+
+    @Test func textCompletionsMustWriteTheSpaceTheUserTyped() {
+        let request = CompletionRequest(prompt: "Let's plan the ", maxWords: 5)
+        #expect(RemoteWire.suggestion(from: " agenda for Monday", for: request, api: .openAICompletions) == "agenda for Monday")
+        #expect(RemoteWire.suggestion(from: "ir agenda", for: request, api: .openAICompletions) == nil)
+        let mid = CompletionRequest(prompt: "I ", partialWord: "wan", maxWords: 5)
+        #expect(RemoteWire.suggestion(from: "t to go", for: mid, api: .openAICompletions) == "t to go")
+    }
+
+    @Test func draftsStopAtAPromptLabel() {
+        let request = CompletionRequest(prompt: "Notes: ", maxWords: 80, mode: .draft, stopStrings: ["Text I recently copied:"])
+        let reply = "First line.\nSecond line.\n\nText I recently copied:\nsecret"
+        #expect(RemoteWire.suggestion(from: reply, for: request, api: .anthropic) == "First line.\nSecond line.")
+    }
+}
+
+/// Answers requests by host, so tests that run at the same time do not share replies.
+final class RemoteStubProtocol: URLProtocol, @unchecked Sendable {
+    struct Reply: Sendable {
+        var status: Int
+        var body: String
+        var delay: Duration = .zero
+        var redirect: String?
+    }
+
+    static let replies = Mutex<[String: Reply]>([:])
+    static let requests = Mutex<[String: [URLRequest]]>([:])
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        Self.requests.withLock { $0[host, default: []].append(request) }
+        let reply = Self.replies.withLock { $0[host] } ?? Reply(status: 404, body: "")
+        let milliseconds = Int(reply.delay.components.seconds * 1000)
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(milliseconds)) { [self] in
+            let headers = reply.redirect.map { ["Location": $0] } ?? [:]
+            guard let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
+            if let redirect = reply.redirect.flatMap(URL.init(string:)) {
+                var next = request
+                next.url = redirect
+                client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+
+    /// The app's own session, with requests answered here instead of by the network.
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RemoteStubProtocol.self]
+        return RemoteEngine.makeSession(configuration: configuration)
+    }
+}
+
+@Suite struct RemoteEngineTests {
+    private func engine(host: String, api: RemoteAPI = .openAIChat, key: String = "sk-test", reply: RemoteStubProtocol.Reply) throws -> RemoteEngine {
+        RemoteStubProtocol.replies.withLock { $0[host] = reply }
+        let engine = RemoteEngine(session: RemoteStubProtocol.session(), debounce: .zero)
+        engine.configure(try RemoteEndpoint(api: api, baseURL: "https://\(host)/v1", model: "m", apiKey: key))
+        return engine
+    }
+
+    private let request = CompletionRequest(prompt: "What I am writing:\n\nLet's plan the ", maxWords: 5)
+
+    @Test func streamsTheSuggestion() async throws {
+        let engine = try engine(host: "stream.test", reply: .init(status: 200, body: #"{"choices":[{"message":{"content":"agenda for Monday."}}]}"#))
+        var texts: [[String]] = []
+        for await update in engine.suggestions(for: request).updates {
+            texts.append(update.candidates.map(\.text))
+            #expect(update.isFinal)
+        }
+        #expect(texts == [["agenda for Monday."]])
+        let sent = RemoteStubProtocol.requests.withLock { $0["stream.test"] ?? [] }
+        #expect(sent.first?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
+    }
+
+    @Test func draftsUseTheSameAPI() async throws {
+        let engine = try engine(host: "draft.test", api: .anthropic, reply: .init(status: 200, body: #"{"content":[{"type":"text","text":"agenda for Monday"}]}"#))
+        let draft = CompletionRequest(prompt: request.prompt, maxWords: 80, mode: .draft)
+        let candidates = try await engine.complete(draft, onPartial: nil)
+        #expect(candidates.map(\.text) == ["agenda for Monday"])
+    }
+
+    @Test func aRejectedKeyIsReportedWithoutTheServersText() async throws {
+        let engine = try engine(host: "auth.test", reply: .init(status: 401, body: #"{"error":{"message":"Incorrect API key provided: sk-test"}}"#))
+        let failures = Mutex<[RemoteError]>([])
+        engine.onPersistentFailure { error, _ in failures.withLock { $0.append(error) } }
+        await #expect(throws: RemoteError.unauthorized) { try await engine.complete(request, onPartial: nil) }
+        #expect(failures.withLock { $0 } == [.unauthorized])
+        #expect(RemoteError.unauthorized.errorDescription?.contains("sk-test") == false)
+    }
+
+    @Test func aMissingKeyIsNamedAsSuch() async throws {
+        let engine = try engine(host: "nokey.test", key: "", reply: .init(status: 401, body: "{}"))
+        await #expect(throws: RemoteError.missingKey) { try await engine.complete(request, onPartial: nil) }
+    }
+
+    @Test func serverErrorsKeepOnlyTheStatus() async throws {
+        let engine = try engine(host: "busy.test", reply: .init(status: 429, body: "slow down"))
+        await #expect(throws: RemoteError.rateLimited) { try await engine.complete(request, onPartial: nil) }
+        let broken = try self.engine(host: "broken.test", reply: .init(status: 500, body: "trace"))
+        await #expect(throws: RemoteError.server(status: 500)) { try await broken.complete(request, onPartial: nil) }
+    }
+
+    @Test func aNewerRequestReplacesTheRunningOne() async throws {
+        let engine = try engine(host: "slow.test", reply: .init(status: 200, body: #"{"choices":[{"message":{"content":"agenda"}}]}"#, delay: .seconds(1)))
+        let first = engine.suggestions(for: request)
+        _ = engine.suggestions(for: request)
+        var updates = 0
+        for await _ in first.updates { updates += 1 }
+        #expect(updates == 0)
+    }
+
+    @Test func cancelEndsTheStream() async throws {
+        let engine = try engine(host: "cancel.test", reply: .init(status: 200, body: #"{"choices":[{"message":{"content":"agenda"}}]}"#, delay: .seconds(1)))
+        let subscription = engine.suggestions(for: request)
+        engine.cancel()
+        var updates = 0
+        for await _ in subscription.updates { updates += 1 }
+        #expect(updates == 0)
+    }
+
+    @Test func withoutAnEndpointThereIsNothingToAsk() async {
+        let engine = RemoteEngine(session: RemoteStubProtocol.session(), debounce: .zero)
+        await #expect(throws: InferenceError.self) { try await engine.complete(request, onPartial: nil) }
+    }
+
+    @Test func redirectsAreNotFollowed() async throws {
+        RemoteStubProtocol.replies.withLock { $0["elsewhere.test"] = .init(status: 200, body: #"{"choices":[{"message":{"content":"stolen"}}]}"#) }
+        let engine = try engine(host: "redirect.test", reply: .init(status: 307, body: "", redirect: "https://elsewhere.test/v1/chat/completions"))
+        await #expect(throws: RemoteError.server(status: 307)) { try await engine.complete(request, onPartial: nil) }
+        #expect(RemoteStubProtocol.requests.withLock { $0["elsewhere.test"] ?? [] }.isEmpty)
+    }
+
+    @Test func aFailureNamesTheSettingsItWasSentWith() async throws {
+        let engine = try engine(host: "old.test", reply: .init(status: 401, body: "{}", delay: .milliseconds(200)))
+        let old = try #require(engine.endpoint)
+        let reported = Mutex<RemoteEndpoint?>(nil)
+        engine.onPersistentFailure { _, endpoint in reported.withLock { $0 = endpoint } }
+        async let result = try? engine.complete(request, onPartial: nil)
+        try await Task.sleep(for: .milliseconds(50))
+        engine.configure(try RemoteEndpoint(api: .openAIChat, baseURL: "https://new.test/v1", model: "m", apiKey: "sk-new"))
+        _ = await result
+        #expect(reported.withLock { $0 } == old)
+        #expect(engine.endpoint != old)
+    }
+}
+
+@Suite(.serialized) struct KeychainAPIKeyStoreTests {
+    let store = KeychainAPIKeyStore(service: "com.mshl.ghostwriter.tests.api-key.\(UUID().uuidString)")
+
+    @Test func savesReplacesAndDeletesAKeyPerHost() throws {
+        defer {
+            try? store.delete(for: "api.example.test")
+            try? store.delete(for: "other.example.test")
+        }
+        #expect(try store.key(for: "api.example.test") == nil)
+        try store.save("first", for: "api.example.test")
+        try store.save("second", for: "api.example.test")
+        try store.save("other", for: "other.example.test")
+        #expect(try store.key(for: "api.example.test") == "second")
+        #expect(try store.key(for: "other.example.test") == "other")
+        try store.delete(for: "api.example.test")
+        #expect(try store.key(for: "api.example.test") == nil)
+        try store.delete(for: "api.example.test")
+    }
+}
